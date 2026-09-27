@@ -61,7 +61,7 @@ mod tests {
         assert_eq!(human_size(1024), "1.0 KB");
         assert_eq!(human_size(1536), "1.5 KB");
         assert_eq!(human_size(1024 * 1024), "1.0 MB");
-        assert_eq!(human_size(u64::MAX).ends_with("TB"), true);
+        assert!(human_size(u64::MAX).ends_with("TB"));
     }
 
     #[test]

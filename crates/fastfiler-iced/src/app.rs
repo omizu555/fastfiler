@@ -98,6 +98,8 @@ pub struct App {
     /// 非最大化時の最後の位置サイズ (最大化中の保存はこれを使う)。
     saved_bounds: Option<[f32; 4]>,
     restore_maximized: bool,
+    /// セッションを保存するか (BootOptions::persist_session)。
+    persist_session: bool,
     /// メインウィンドウ Id (is_maximized 問い合わせ用)。
     window_id: Option<window::Id>,
     /// Win32 HWND (シェルメニュー / OLE 用。WindowOpened 後に確定)。
@@ -179,10 +181,42 @@ pub enum Msg {
     AutoClose,
 }
 
+/// 起動条件。本番は環境変数から組み立て (`boot`)、テストは直接渡す (`boot_with`) —
+/// テストが env (プロセス共有) を書き換えずに済み、並列実行できる。
+#[derive(Debug, Clone)]
+pub struct BootOptions {
+    /// 最初に開くフォルダ (セッション復元しない場合 / 復元失敗時の起点)。
+    pub start: PathBuf,
+    /// セッションを復元・保存するか。false = 検証モード (単発の検証実行が
+    /// ユーザーの実セッションを 1 ペインに上書きしないよう、保存も抑止する)。
+    pub persist_session: bool,
+}
+
+impl BootOptions {
+    /// `FASTFILER_OPEN=<path>` 指定時は そのフォルダ + 検証モード。
+    pub fn from_env() -> Self {
+        match std::env::var_os("FASTFILER_OPEN") {
+            Some(p) => Self {
+                start: PathBuf::from(p),
+                persist_session: false,
+            },
+            None => Self {
+                start: dirs_home(),
+                persist_session: true,
+            },
+        }
+    }
+}
+
 pub fn boot() -> (App, Task<Msg>) {
-    let start = std::env::var("FASTFILER_OPEN")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| dirs_home());
+    boot_with(BootOptions::from_env())
+}
+
+pub fn boot_with(opts: BootOptions) -> (App, Task<Msg>) {
+    let BootOptions {
+        start,
+        persist_session,
+    } = opts;
     let synth = std::env::var("FASTFILER_SYNTH")
         .ok()
         .and_then(|v| v.parse().ok());
@@ -194,11 +228,11 @@ pub fn boot() -> (App, Task<Msg>) {
             reported: false,
         });
 
-    // セッション復元 (F-1001)。FASTFILER_OPEN 指定時は復元をスキップ (検証用)
-    let session = if std::env::var("FASTFILER_OPEN").is_ok() {
-        None
-    } else {
+    // セッション復元 (F-1001)。検証モードでは復元をスキップ
+    let session = if persist_session {
         fastfiler_core::session::load()
+    } else {
+        None
     };
     let (mut model, restored_panes, saved_bounds, restore_maximized) = match &session {
         Some(data) => {
@@ -243,6 +277,7 @@ pub fn boot() -> (App, Task<Msg>) {
         window_pos: None,
         saved_bounds,
         restore_maximized,
+        persist_session,
         window_id: None,
         hwnd: None,
         scale_factor: 1.0,
@@ -1112,9 +1147,8 @@ impl App {
     }
 
     fn save_session(&mut self, maximized: bool) {
-        // FASTFILER_OPEN は「復元スキップ (検証用)」— 保存も抑止しないと
-        // 単発の検証実行がユーザーの実セッションを 1 ペインに上書きしてしまう
-        if std::env::var_os("FASTFILER_OPEN").is_some() {
+        // 検証モードは保存も抑止する (BootOptions::persist_session)
+        if !self.persist_session {
             return;
         }
         crate::settings::flush();

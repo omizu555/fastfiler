@@ -12,15 +12,50 @@ use fastfiler_iced::app::{self, App, Msg};
 use fastfiler_iced::settings_view::SettingsMsg;
 use iced_test::simulator;
 
-/// テスト用に単一ペイン (temp フォルダ) で起動する。
-/// FASTFILER_OPEN はセッションの読み込みも保存も抑止する (検証モード)。
-fn boot_app() -> App {
-    // SAFETY: テストは 1 プロセスで直列に env を読む前に設定する
-    unsafe {
-        std::env::set_var("FASTFILER_OPEN", std::env::temp_dir());
-    }
-    let (app, _task) = app::boot();
+/// プロセス全体のグローバル設定 (APPDATA / ホットキー) の読み書きロック。
+/// **App を起動するテストは先頭で `shared()` を取り最後まで保持する** (並列可)。
+/// グローバル設定を書き換えるテストだけ `exclusive()` を取る (他と排他)。
+/// 起動先フォルダは env でなく `boot_with` の引数で渡すので、ロック不要。
+static GLOBALS: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+fn shared() -> std::sync::RwLockReadGuard<'static, ()> {
+    // 先行テストの panic で poison されても後続は続行する
+    GLOBALS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn exclusive() -> std::sync::RwLockWriteGuard<'static, ()> {
+    GLOBALS.write().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 指定フォルダを開いた検証モード (セッションの復元・保存なし) で起動する。
+fn boot_at(start: impl Into<std::path::PathBuf>) -> App {
+    let (app, _task) = app::boot_with(app::BootOptions {
+        start: start.into(),
+        persist_session: false,
+    });
     app
+}
+
+/// テスト用に単一ペイン (temp フォルダ) で起動する。
+fn boot_app() -> App {
+    boot_at(std::env::temp_dir())
+}
+
+/// マウス入力の組み立て (Simulator::simulate へ流す)。
+fn mv(p: iced::Point) -> iced::Event {
+    iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: p })
+}
+fn press() -> iced::Event {
+    press_btn(iced::mouse::Button::Left)
+}
+fn release() -> iced::Event {
+    release_btn(iced::mouse::Button::Left)
+}
+fn press_btn(b: iced::mouse::Button) -> iced::Event {
+    iced::Event::Mouse(iced::mouse::Event::ButtonPressed(b))
+}
+fn release_btn(b: iced::mouse::Button) -> iced::Event {
+    iced::Event::Mouse(iced::mouse::Event::ButtonReleased(b))
 }
 
 /// キー押下イベントの組み立て (iced の KeyPressed は 7 フィールド —
@@ -54,6 +89,7 @@ fn click_and_apply(app: &mut App, label: &str) -> usize {
 
 #[test]
 fn ui_smoke_buttons_and_screens() {
+    let _g = shared();
     let mut app = boot_app();
 
     // 1. 設定ボタン → 設定画面が開く
@@ -103,6 +139,7 @@ fn ui_smoke_buttons_and_screens() {
 
 #[test]
 fn ui_smoke_settings_controls() {
+    let _g = shared();
     let mut app = boot_app();
     click_and_apply(&mut app, "設定");
 
@@ -126,6 +163,7 @@ fn ui_smoke_settings_controls() {
 /// までの通し検証 (ユーザー報告「メニューは出るが実際はコピーされない」の再現)。
 #[test]
 fn external_right_drop_copies_real_file() {
+    let _g = shared();
     // 送り元ファイルと送り先フォルダを用意
     let base = std::env::temp_dir().join(format!("ff_ui_dnd_{}", std::process::id()));
     let src_dir = base.join("src");
@@ -135,11 +173,7 @@ fn external_right_drop_copies_real_file() {
     let src_file = src_dir.join("dropped.txt");
     std::fs::write(&src_file, b"payload").unwrap();
 
-    // SAFETY: テストプロセス内で最初に設定
-    unsafe {
-        std::env::set_var("FASTFILER_OPEN", &dest_dir);
-    }
-    let (mut app, _task) = app::boot();
+    let mut app = boot_at(&dest_dir);
 
     // 外部右ドロップ相当を投入 → DropMenu が開く
     let pane = {
@@ -199,10 +233,8 @@ fn external_right_drop_copies_real_file() {
 /// ヒットテスト表が正しく更新されることを検証する (手動注入なし)。
 #[test]
 fn ole_hit_test_follows_active_tab() {
-    unsafe {
-        std::env::set_var("FASTFILER_OPEN", std::env::temp_dir());
-    }
-    let (mut app, _task) = app::boot();
+    let _g = shared();
+    let mut app = boot_app();
     let first_pane = app::focused_pane_for_test(&app);
 
     // 起動直後、マウスを一度も動かさずに即ドロップされても解決できること
@@ -252,14 +284,12 @@ fn ole_hit_test_follows_active_tab() {
 /// 分割相手のペインで離すと無反応になるバグ (実機報告) の再現と検証。
 #[test]
 fn internal_right_drag_across_panes_opens_chooser() {
+    let _g = shared();
     // 行が必要なので実ファイルを持つフォルダを開く
     let base = std::env::temp_dir().join(format!("ff_rdrag_{}", std::process::id()));
     std::fs::create_dir_all(&base).unwrap();
     std::fs::write(base.join("a.txt"), b"x").unwrap();
-    unsafe {
-        std::env::set_var("FASTFILER_OPEN", &base);
-    }
-    let (mut app, _task) = app::boot();
+    let mut app = boot_at(&base);
     // 読み込み完了を待つ代わりに直接 Loaded を作れないため、実読み込みを促す:
     // boot の LoadDir はタスク実行されないので、エントリを同期投入する
     let pane = app::focused_pane_for_test(&app);
@@ -297,13 +327,7 @@ fn internal_right_drag_across_panes_opens_chooser() {
             let mut ui = simulator(app::view(&app));
             let p = iced::Point::new(500.0, y as f32);
             ui.point_at(p);
-            let _ = ui.simulate(vec![
-                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: p }),
-                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-                    iced::mouse::Button::Left,
-                )),
-            ]);
+            let _ = ui.simulate(vec![mv(p), press(), release()]);
             ui.into_messages().any(|m| {
                 matches!(
                     m,
@@ -321,18 +345,10 @@ fn internal_right_drag_across_panes_opens_chooser() {
     {
         let mut ui = simulator(app::view(&app));
         ui.point_at(row_pos);
-        let _ = ui.simulate(vec![
-            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: row_pos }),
-            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
-                iced::mouse::Button::Right,
-            )),
-        ]);
-        ui.point_at(iced::Point::new(row_pos.x + 12.0, row_pos.y));
-        let _ = ui.simulate(std::iter::once(iced::Event::Mouse(
-            iced::mouse::Event::CursorMoved {
-                position: iced::Point::new(row_pos.x + 12.0, row_pos.y),
-            },
-        )));
+        let _ = ui.simulate(vec![mv(row_pos), press_btn(iced::mouse::Button::Right)]);
+        let moved = iced::Point::new(row_pos.x + 12.0, row_pos.y);
+        ui.point_at(moved);
+        let _ = ui.simulate(std::iter::once(mv(moved)));
         let msgs: Vec<Msg> = ui.into_messages().collect();
         let msgs_dbg: Vec<String> = msgs.iter().map(|m| format!("{m:?}")).collect();
         let started = msgs.iter().any(|m| {
@@ -358,12 +374,7 @@ fn internal_right_drag_across_panes_opens_chooser() {
     {
         let mut ui = simulator(app::view(&app));
         ui.point_at(drop_pos);
-        let _ = ui.simulate(vec![
-            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: drop_pos }),
-            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-                iced::mouse::Button::Right,
-            )),
-        ]);
+        let _ = ui.simulate(vec![mv(drop_pos), release_btn(iced::mouse::Button::Right)]);
         let msgs: Vec<Msg> = ui.into_messages().collect();
         assert!(
             !msgs.is_empty(),
@@ -411,13 +422,7 @@ fn boot_with_selected_rows() -> (App, iced::Point) {
             let mut ui = simulator(app::view(&app));
             let p = iced::Point::new(500.0, y as f32);
             ui.point_at(p);
-            let _ = ui.simulate(vec![
-                iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: p }),
-                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-                    iced::mouse::Button::Left,
-                )),
-            ]);
+            let _ = ui.simulate(vec![mv(p), press(), release()]);
             ui.into_messages().any(|m| {
                 matches!(
                     m,
@@ -436,18 +441,14 @@ fn boot_with_selected_rows() -> (App, iced::Point) {
 /// 選択済み行の修飾なし押下は選択を維持し、ドラッグは選択全体を運ぶ。
 #[test]
 fn left_drag_carries_whole_selection() {
+    let _g = shared();
     let (mut app, row_pos) = boot_with_selected_rows();
     let mut ui = simulator(app::view(&app));
     ui.point_at(row_pos);
-    let _ = ui.simulate(vec![
-        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: row_pos }),
-        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-    ]);
+    let _ = ui.simulate(vec![mv(row_pos), press()]);
     let moved = iced::Point::new(row_pos.x + 12.0, row_pos.y);
     ui.point_at(moved);
-    let _ = ui.simulate(std::iter::once(iced::Event::Mouse(
-        iced::mouse::Event::CursorMoved { position: moved },
-    )));
+    let _ = ui.simulate(std::iter::once(mv(moved)));
     let msgs: Vec<Msg> = ui.into_messages().collect();
     let started = msgs.iter().any(|m| {
         matches!(
@@ -480,6 +481,7 @@ fn left_drag_carries_whole_selection() {
 /// (編集はその時点で破棄される — エクスプローラ準拠)。
 #[test]
 fn list_click_works_while_path_edit_is_open() {
+    let _g = shared();
     let (mut app, row_pos) = boot_with_selected_rows();
 
     // パスバー (ボタン表示、ラベル=現在パス) をクリック → 編集モードへ
@@ -496,13 +498,7 @@ fn list_click_works_while_path_edit_is_open() {
     // 編集中に行 0 を普通にクリック (press + release)
     let mut ui = simulator(app::view(&app));
     ui.point_at(row_pos);
-    let _ = ui.simulate(vec![
-        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: row_pos }),
-        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-            iced::mouse::Button::Left,
-        )),
-    ]);
+    let _ = ui.simulate(vec![mv(row_pos), press(), release()]);
     let msgs: Vec<Msg> = ui.into_messages().collect();
     assert!(!msgs.is_empty(), "編集中の一覧クリックが無反応");
     for m in msgs {
@@ -524,16 +520,11 @@ fn list_click_works_while_path_edit_is_open() {
 /// 上と対: ドラッグに至らない単純クリックは、離した時点で単一選択へ確定する。
 #[test]
 fn plain_click_on_selection_collapses_on_release() {
+    let _g = shared();
     let (mut app, row_pos) = boot_with_selected_rows();
     let mut ui = simulator(app::view(&app));
     ui.point_at(row_pos);
-    let _ = ui.simulate(vec![
-        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: row_pos }),
-        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-            iced::mouse::Button::Left,
-        )),
-    ]);
+    let _ = ui.simulate(vec![mv(row_pos), press(), release()]);
     let msgs: Vec<Msg> = ui.into_messages().collect();
     let released = msgs.iter().any(|m| {
         matches!(
@@ -561,6 +552,7 @@ fn plain_click_on_selection_collapses_on_release() {
 /// ドライブは domain の生形式 ("Q:\" — 末尾 \ 付き) のまま注入する。
 #[test]
 fn tree_drive_click_navigates_with_clean_path() {
+    let _g = shared();
     let mut app = boot_app();
     let _ = app::update(
         &mut app,
@@ -574,13 +566,7 @@ fn tree_drive_click_navigates_with_clean_path() {
     let pos = iced::Point::new(x, y);
     let mut ui = simulator(app::view(&app));
     ui.point_at(pos);
-    let _ = ui.simulate(vec![
-        iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: pos }),
-        iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-        iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-            iced::mouse::Button::Left,
-        )),
-    ]);
+    let _ = ui.simulate(vec![mv(pos), press(), release()]);
     let msgs: Vec<Msg> = ui.into_messages().collect();
     let navigated = msgs.iter().any(|m| {
         matches!(
@@ -602,6 +588,7 @@ fn tree_drive_click_navigates_with_clean_path() {
 /// 行分割と CreateDir 発行そのものは core の単体テスト側。
 #[test]
 fn new_folder_modal_is_multiline_editor() {
+    let _g = shared();
     use iced::widget::text_editor::{Action, Edit};
     let hint = app::MULTILINE_HINT;
     let open = |app: &mut App| {
@@ -617,11 +604,9 @@ fn new_folder_modal_is_multiline_editor() {
         let mut ui = simulator(app::view(app));
         ui.point_at(pos);
         let _ = ui.simulate(vec![
-            iced::Event::Mouse(iced::mouse::Event::CursorMoved { position: pos }),
-            iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
-            iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
-                iced::mouse::Button::Left,
-            )),
+            mv(pos),
+            press(),
+            release(),
             key_pressed(
                 iced::keyboard::Key::Named(key),
                 iced::keyboard::Modifiers::default(),
@@ -692,6 +677,7 @@ fn new_folder_modal_is_multiline_editor() {
 /// KeyPressed → clipboard::read の配線は実クリップボードが要るため対象外。
 #[test]
 fn search_paste_appends_text_to_query() {
+    let _g = shared();
     use fastfiler_core::PaneMsg;
     let mut app = boot_app();
     let _ = app::update(&mut app, Msg::Core(AppMsg::Focused(PaneMsg::OpenSearch)));
@@ -717,6 +703,7 @@ fn search_paste_appends_text_to_query() {
 /// 戻ってきたときに復元される — 編集中は毎キー同期しない設計の安全網。
 #[test]
 fn multiline_editor_input_survives_tab_switch() {
+    let _g = shared();
     use iced::widget::text_editor::{Action, Edit};
     let hint = app::MULTILINE_HINT;
     let mut app = boot_app();
@@ -760,6 +747,7 @@ fn multiline_editor_input_survives_tab_switch() {
 /// focused が直接差し替わる) でも、エディタ入力はフラッシュ → 復元される。
 #[test]
 fn multiline_editor_input_survives_ole_focus_move() {
+    let _g = shared();
     use iced::widget::text_editor::{Action, Edit};
     let hint = app::MULTILINE_HINT;
     let mut app = boot_app();
@@ -826,6 +814,7 @@ fn multiline_editor_input_survives_ole_focus_move() {
 /// 吸収する通し (iced 層) — listing が二重に走らない。
 #[test]
 fn opdone_reload_absorbs_watcher_debounce() {
+    let _g = shared();
     use fastfiler_core::domain_event::DomainEvent;
     use fastfiler_iced::effects::OpOutcome;
     let mut app = boot_app();
@@ -867,12 +856,37 @@ fn opdone_reload_absorbs_watcher_debounce() {
 /// 割り当てが無いのが正しい — 既定とカスタムの両方をヘッドレスで検証する。
 #[test]
 fn search_shortcut_opens_search_bar() {
+    let _g = exclusive();
     // APPDATA をテスト用に隔離 (実ユーザーの hotkeys.json に依存しない)
     let base = std::env::temp_dir().join(format!("ff_hk_{}", std::process::id()));
     std::fs::create_dir_all(base.join("FastFiler")).unwrap();
+    // 終了時 (panic 含む) に APPDATA とホットキーを既定へ戻す — 残すと後続テストが
+    // Ctrl+K 割当・消えたフォルダのまま走る
+    struct Restore {
+        base: std::path::PathBuf,
+        appdata: Option<std::ffi::OsString>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.base.join("FastFiler").join("hotkeys.json"));
+            fastfiler_iced::hotkeys::reload(); // ファイルなし → 既定
+            let _ = std::fs::remove_dir_all(&self.base);
+            // SAFETY: exclusive() 保持中 (他テストは起動も env 参照もしていない)
+            unsafe {
+                match &self.appdata {
+                    Some(v) => std::env::set_var("APPDATA", v),
+                    None => std::env::remove_var("APPDATA"),
+                }
+            }
+        }
+    }
+    let _restore = Restore {
+        base: base.clone(),
+        appdata: std::env::var_os("APPDATA"),
+    };
+    // SAFETY: exclusive() 保持中
     unsafe {
         std::env::set_var("APPDATA", &base);
-        std::env::set_var("FASTFILER_OPEN", std::env::temp_dir());
     }
 
     let press = |app: &mut App, ch: &str| {
@@ -891,7 +905,7 @@ fn search_shortcut_opens_search_bar() {
 
     // 既定 (ファイルなし → 自動生成): Ctrl+F で検索バーが開く
     fastfiler_iced::hotkeys::reload();
-    let (mut app, _task) = app::boot();
+    let mut app = boot_app();
     assert!(!search_bar_visible(&app), "初期状態で検索バーが出ている");
     press(&mut app, "f");
     assert!(
@@ -906,7 +920,7 @@ fn search_shortcut_opens_search_bar() {
     )
     .unwrap();
     fastfiler_iced::hotkeys::reload();
-    let (mut app2, _task) = app::boot();
+    let mut app2 = boot_app();
     press(&mut app2, "f");
     assert!(
         !search_bar_visible(&app2),
@@ -917,5 +931,210 @@ fn search_shortcut_opens_search_bar() {
         search_bar_visible(&app2),
         "カスタムの Ctrl+K で検索バーが開かない"
     );
-    let _ = std::fs::remove_dir_all(&base);
+}
+
+// ---- スクロールバー (自前 widget 単体を Simulator に載せて入力列を流す) ----
+
+use fastfiler_core::tree::{TreeChild, TreeMsg, TreeState};
+use fastfiler_iced::widgets::file_list::{FileList, ListEvent, HEADER_H};
+use fastfiler_iced::widgets::tree_list::{TreeEvent, TreeList};
+
+/// 入力 1 段: カーソル位置と、その位置で流すイベント列。
+/// イベントは流す直前に生成する (RedrawRequested の時刻を押下より後にするため —
+/// Simulator の生成はフォント読込で数秒かかることがある)。
+type Step<'s> = (iced::Point, &'s dyn Fn() -> Vec<iced::Event>);
+
+/// widget 単体を `size` の Simulator に載せて入力列を流し、発行メッセージを返す。
+fn drive<'a, M: 'a>(
+    size: (f32, f32),
+    widget: impl Into<iced::Element<'a, M>>,
+    steps: &[Step],
+) -> Vec<M> {
+    let mut ui = iced_test::Simulator::with_size(
+        iced::Settings::default(),
+        iced::Size::new(size.0, size.1),
+        widget,
+    );
+    for (p, events) in steps {
+        ui.point_at(*p);
+        let _ = ui.simulate(events());
+    }
+    ui.into_messages().collect()
+}
+
+/// 400x300 の FileList (`rows` 行) に入力列を流す。
+fn scrollbar_events(rows: usize, steps: &[Step]) -> Vec<ListEvent> {
+    let mut pane = fastfiler_core::PaneState::new(std::env::temp_dir());
+    pane.entries = (0..rows)
+        .map(|i| fastfiler_core::Entry::new(format!("f{i}.txt"), false, 1, 0, None, false))
+        .collect();
+    let icons = std::collections::HashMap::new();
+    drive((400.0, 300.0), FileList::new(&pane, &icons, |e| e), steps)
+}
+
+/// 200x300 の TreeList (C: + 子 100 行 — スクロール可能) に入力列を流す。
+fn tree_scrollbar_events(steps: &[Step]) -> Vec<TreeEvent> {
+    let mut t = TreeState::default();
+    t.update(TreeMsg::DrivesLoaded(vec![("C:".into(), "OS".into())]));
+    let c = std::path::PathBuf::from("C:\\");
+    t.update(TreeMsg::Toggle(c.clone()));
+    t.update(TreeMsg::ChildrenLoaded {
+        path: c.clone(),
+        dirs: (0..100)
+            .map(|i| TreeChild {
+                name: format!("d{i}"),
+                path: c.join(format!("d{i}")),
+            })
+            .collect(),
+    });
+    assert_eq!(t.rows().len(), 101);
+    drive((200.0, 300.0), TreeList::new(&t, |e| e), steps)
+}
+
+fn redraw_after(ms: u64) -> iced::Event {
+    iced::Event::Window(iced::window::Event::RedrawRequested(
+        iced::time::Instant::now() + std::time::Duration::from_millis(ms),
+    ))
+}
+
+fn scrolled(evs: &[ListEvent]) -> Vec<f32> {
+    evs.iter()
+        .filter_map(|e| match e {
+            ListEvent::Scrolled(o) => Some(*o),
+            _ => None,
+        })
+        .collect()
+}
+
+fn tree_scrolled(evs: &[TreeEvent]) -> Vec<f32> {
+    evs.iter()
+        .filter_map(|e| match e {
+            TreeEvent::Scrolled(o) => Some(*o),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 実機要望「スクロールバーが掴めない」: つまみを押して動かすとスクロールし、
+/// 離した後の移動では動かない。行選択には化けない。
+#[test]
+fn scrollbar_thumb_drag_scrolls_until_release() {
+    let thumb = iced::Point::new(396.0, HEADER_H + 5.0);
+    let down = iced::Point::new(396.0, HEADER_H + 105.0);
+    let after = iced::Point::new(396.0, HEADER_H + 200.0);
+    let evs = scrollbar_events(
+        100,
+        &[
+            (thumb, &|| vec![mv(thumb), press()]),
+            (down, &|| vec![mv(down)]),
+            (down, &|| vec![release()]),
+            (after, &|| vec![mv(after)]),
+        ],
+    );
+    let s = scrolled(&evs);
+    assert_eq!(
+        s.len(),
+        1,
+        "ドラッグ中の 1 回だけスクロールするはず: {evs:?}"
+    );
+    assert!(s[0] > 0.0);
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, ListEvent::RowPressed { .. })),
+        "スクロールバー押下が行選択に化けた: {evs:?}"
+    );
+}
+
+/// ウィンドウ外へ出たらドラッグを破棄する (窓外の Released は届かない)。
+#[test]
+fn scrollbar_drag_cancelled_on_cursor_left() {
+    let thumb = iced::Point::new(396.0, HEADER_H + 5.0);
+    let down = iced::Point::new(396.0, HEADER_H + 105.0);
+    let evs = scrollbar_events(
+        100,
+        &[
+            (thumb, &|| vec![mv(thumb), press()]),
+            (thumb, &|| {
+                vec![iced::Event::Mouse(iced::mouse::Event::CursorLeft)]
+            }),
+            (down, &|| vec![mv(down)]),
+        ],
+    );
+    assert!(scrolled(&evs).is_empty(), "窓外に出た後も動いた: {evs:?}");
+}
+
+/// トラック押下は 1 ページ送り (Windows 標準)。押し続けるとリピートし、
+/// 離すと止まる。
+#[test]
+fn scrollbar_track_press_pages_and_repeats_while_held() {
+    let track = iced::Point::new(396.0, 290.0);
+    let list_h = 300.0 - HEADER_H;
+    let evs = scrollbar_events(
+        100,
+        &[
+            (track, &|| vec![mv(track), press()]),
+            (track, &|| vec![redraw_after(10)]), // 遅延前 → リピートしない
+            (track, &|| vec![redraw_after(1000)]), // 遅延後 → リピート
+            (track, &|| vec![release()]),
+            (track, &|| vec![redraw_after(5000)]), // 離した後 → 止まる
+        ],
+    );
+    let s = scrolled(&evs);
+    assert_eq!(s.len(), 2, "押下 + リピート 1 回のはず: {evs:?}");
+    // Simulator は view を作り直さないので、どちらも offset 0 から 1 ページ
+    assert!((s[0] - list_h).abs() < 0.5, "1 ページ送りでない: {s:?}");
+}
+
+/// 内容が収まるならスクロールバーは無く、右端のクリックは行に届く。
+#[test]
+fn scrollbar_absent_when_content_fits() {
+    let p = iced::Point::new(396.0, HEADER_H + 5.0);
+    let evs = scrollbar_events(3, &[(p, &|| vec![mv(p), press(), release()])]);
+    assert!(scrolled(&evs).is_empty());
+    assert!(
+        evs.iter()
+            .any(|e| matches!(e, ListEvent::RowPressed { ix: 0, .. })),
+        "右端クリックが行に届かない: {evs:?}"
+    );
+}
+
+// ---- ツリー側のスクロールバー (FileList と同じ部品の組み込み確認) ----
+
+/// つまみドラッグでスクロールし、行のクリック (開く/展開) には化けない。
+#[test]
+fn tree_scrollbar_thumb_drag_scrolls() {
+    let thumb = iced::Point::new(196.0, 5.0);
+    let down = iced::Point::new(196.0, 100.0);
+    let evs = tree_scrollbar_events(&[
+        (thumb, &|| vec![mv(thumb), press()]),
+        (down, &|| vec![mv(down)]),
+        (down, &|| vec![release()]),
+        (thumb, &|| vec![mv(thumb)]),
+    ]);
+    let s = tree_scrolled(&evs);
+    assert_eq!(s.len(), 1, "ドラッグ中の 1 回だけのはず: {evs:?}");
+    assert!(s[0] > 0.0);
+    assert!(
+        !evs.iter()
+            .any(|e| matches!(e, TreeEvent::Open(_) | TreeEvent::Toggle(_))),
+        "スクロールバー押下が行クリックに化けた: {evs:?}"
+    );
+}
+
+/// トラック押し続けでページ送りがリピートし、離すと止まる。
+#[test]
+fn tree_scrollbar_track_press_repeats_while_held() {
+    let track = iced::Point::new(196.0, 290.0);
+    let evs = tree_scrollbar_events(&[
+        (track, &|| vec![mv(track), press()]),
+        (track, &|| vec![redraw_after(1000)]),
+        (track, &|| vec![release()]),
+        (track, &|| vec![redraw_after(5000)]),
+    ]);
+    let s = tree_scrolled(&evs);
+    assert_eq!(s.len(), 2, "押下 + リピート 1 回のはず: {evs:?}");
+    assert!(
+        (s[0] - 300.0).abs() < 0.5,
+        "1 ページ (=300px) 送りでない: {s:?}"
+    );
 }
