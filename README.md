@@ -4,11 +4,13 @@
 GUI は **iced** (0.14) ベース。Windows エクスプローラの遅さに耐えられず AI に作ってもらいました。
 
 > - 旧 Tauri 2 + Solid.js 実装は 2026-05 のリファクタで削除。
+>   最終地点はタグ `archive/tauri`。
 > - 旧 floem 実装はタブ/ペイン開閉でメモリが増殖する構造問題があり、
 >   2026-06 に GPUI へ全面移植 ([ADR 0012](./doc/adr/0012-migrate-floem-to-gpui.md))。
 > - GPUI 実装は vendor 依存・ライセンス・テスト不能の負債があり、
 >   2026-07 に iced へ全面移植 ([ADR 0013](./doc/adr/0013-migrate-gpui-to-iced.md))。
->   GPUI 版は削除済み (git 履歴のブランチ iced-rewrite 合流以前を参照)。
+>   GPUI 版は削除済み (最終地点はタグ `archive/gpui-final`、移行作業ブランチは
+>   `archive/iced-rewrite`。例: `git switch -c gpui archive/gpui-final` で復元)。
 
 ## 中核アイデンティティ
 

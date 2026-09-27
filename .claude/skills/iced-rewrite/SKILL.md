@@ -32,8 +32,9 @@ FastFiler を GPUI から iced へ全面移植するプロジェクトの入口�
 1. 着手前に GitHub Issue に**自分をアサイン + 着手コメント** (`gh issue edit N --add-assignee @me`)。
    既にアサインがある Issue には触らない。
 2. フェーズ依存 (0 → 1 → 2 → 3 → {4,5,6 並行可} → 7) を守る。
-3. 並行時は `git worktree add ../fastfiler-<topic> iced-rewrite` で分離し、
-   トピックブランチ → `iced-rewrite` へマージ。
+3. 並行時は `git worktree add -b <topic> ../fastfiler-<topic> main` で分離し、
+   トピックブランチ → `main` へマージ (iced-rewrite ブランチは合流済みで削除。
+   旧ブランチの最終地点はタグ `archive/*` に保存 — README「旧実装」参照)。
 4. `doc/plan/*.md` と Issue コメントが共有記憶。セッション終了時に必ず書き残す。
 
 ## ビルド / 検証
