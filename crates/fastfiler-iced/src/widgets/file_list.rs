@@ -24,6 +24,8 @@ use iced::advanced::{Clipboard, Shell};
 use iced::alignment::Vertical;
 use iced::mouse;
 use iced::widget::image;
+
+use super::scrollbar::{ScrollbarState, Spec};
 use iced::{Border, Color, Element, Event, Length, Pixels, Point, Rectangle, Shadow, Size, Theme};
 
 /// ヘッダ行の高さ。
@@ -40,6 +42,8 @@ const GAP: f32 = 8.0;
 const PAD_R: f32 = 8.0;
 /// 左パディング。
 const PAD_L: f32 = 8.0;
+/// スクロールバーのつかみ判定幅 (描画は 6px だが、つかみやすいよう広めに取る)。
+const SB_HIT_W: f32 = 12.0;
 
 /// FileList が発行するイベント。解釈は core (update_pane) が行う。
 #[derive(Debug, Clone)]
@@ -125,6 +129,9 @@ struct State {
     /// 直近で通知したドラッグホバー行 (変化時のみ publish — DragHover の dedupe)。
     last_hover: Option<Option<usize>>,
 
+    /// スクロールバーの入力状態 (つまみドラッグ / ページ送り / ホバー)。
+    sb: ScrollbarState,
+
     /// 通知済みのビューポート高 (変化時のみ publish)。
     notified_h: f32,
 }
@@ -186,6 +193,17 @@ impl<'a, Message> FileList<'a, Message> {
 
     fn max_offset(&self, list_h: f32) -> f32 {
         (self.entries.len() as f32 * self.row_h - list_h).max(0.0)
+    }
+
+    /// 一覧領域右端の縦スクロールバー。
+    fn scroll_spec(&self, list: Rectangle) -> Spec {
+        Spec {
+            area: list,
+            content_h: self.entries.len() as f32 * self.row_h,
+            offset: self.offset,
+            min_thumb: 24.0,
+            hit_w: SB_HIT_W,
+        }
     }
 
     /// 各列の x 座標 (左端)。戻り値: [名前, 更新日時, サイズ, 種類] と右端。
@@ -313,6 +331,15 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileList<'_, Message> {
             shell.publish((self.on_event)(ListEvent::ViewportChanged {
                 height: list.height,
             }));
+        }
+
+        // スクロールバーが消費した入力は行・バンド等に渡さない
+        let spec = self.scroll_spec(list);
+        let on_event = &self.on_event;
+        if state.sb.update(&spec, event, cursor, shell, |o| {
+            on_event(ListEvent::Scrolled(o))
+        }) {
+            return;
         }
 
         match event {
@@ -591,6 +618,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileList<'_, Message> {
     ) {
         use iced::advanced::Renderer as _;
 
+        let state = tree.state.downcast_ref::<State>();
         let bounds = layout.bounds();
         let list = self.list_bounds(bounds);
         let palette = theme.extended_palette();
@@ -825,7 +853,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileList<'_, Message> {
         }
 
         // ---- ラバーバンド矩形 (空白からの左ドラッグ中) ----
-        if let Some((a, b)) = tree.state.downcast_ref::<State>().band {
+        if let Some((a, b)) = state.band {
             let rect = Rectangle {
                 x: a.x.min(b.x),
                 y: a.y.min(b.y).max(list.y),
@@ -854,31 +882,16 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileList<'_, Message> {
         }
 
         // ---- スクロールバー ----
-        let total = self.entries.len() as f32 * self.row_h;
-        if total > list.height && list.height > 0.0 {
-            let thumb_h = (list.height / total * list.height).max(24.0);
-            let thumb_y = list.y + (offset / (total - list.height)) * (list.height - thumb_h);
-            renderer.fill_quad(
-                Quad {
-                    bounds: Rectangle {
-                        x: list.x + list.width - 8.0,
-                        y: thumb_y,
-                        width: 6.0,
-                        height: thumb_h,
-                    },
-                    border: Border {
-                        radius: 3.0.into(),
-                        ..Border::default()
-                    },
-                    shadow: Shadow::default(),
-                    snap: true,
-                },
-                Color {
-                    a: 0.35,
-                    ..palette.background.base.text
-                },
-            );
-        }
+        state.sb.draw(
+            &self.scroll_spec(list),
+            renderer,
+            6.0,
+            2.0,
+            Color {
+                a: 0.35,
+                ..palette.background.base.text
+            },
+        );
     }
 }
 

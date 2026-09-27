@@ -17,8 +17,12 @@ use iced::alignment::Vertical;
 use iced::mouse;
 use iced::{Border, Color, Element, Event, Length, Pixels, Point, Rectangle, Shadow, Size, Theme};
 
+use super::scrollbar::{ScrollbarState, Spec};
+
 const INDENT: f32 = 14.0;
 const ARROW_W: f32 = 16.0;
+/// スクロールバーのつかみ判定幅 (描画は 4px)。
+const SB_HIT_W: f32 = 10.0;
 
 #[derive(Debug, Clone)]
 pub enum TreeEvent {
@@ -47,6 +51,8 @@ struct State {
     notified_h: f32,
     /// 処理済みの reveal (同じ値の再スクロールを防ぐ)。
     last_reveal: Option<usize>,
+    /// スクロールバーの入力状態 (つまみドラッグ / ページ送り / ホバー)。
+    sb: ScrollbarState,
 }
 
 impl<'a, Message> TreeList<'a, Message> {
@@ -64,6 +70,16 @@ impl<'a, Message> TreeList<'a, Message> {
 
     fn max_offset(&self, h: f32) -> f32 {
         (self.rows.len() as f32 * TREE_ROW_H - h).max(0.0)
+    }
+
+    fn scroll_spec(&self, bounds: Rectangle) -> Spec {
+        Spec {
+            area: bounds,
+            content_h: self.rows.len() as f32 * TREE_ROW_H,
+            offset: self.offset,
+            min_thumb: 20.0,
+            hit_w: SB_HIT_W,
+        }
     }
 
     fn row_at(&self, bounds: &Rectangle, pos: Point) -> Option<usize> {
@@ -129,6 +145,14 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TreeList<'_, Message> {
             }
         }
 
+        let spec = self.scroll_spec(bounds);
+        let on_event = &self.on_event;
+        if state.sb.update(&spec, event, cursor, shell, |o| {
+            on_event(TreeEvent::Scrolled(o))
+        }) {
+            return;
+        }
+
         match event {
             Event::Mouse(mouse::Event::WheelScrolled { delta })
                 if cursor.position_over(bounds).is_some() =>
@@ -183,7 +207,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TreeList<'_, Message> {
 
     fn draw(
         &self,
-        _tree: &Tree,
+        tree: &Tree,
         renderer: &mut iced::Renderer,
         theme: &Theme,
         style: &iced::advanced::renderer::Style,
@@ -280,31 +304,16 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TreeList<'_, Message> {
             );
         }
         // スクロールバー
-        let total = self.rows.len() as f32 * TREE_ROW_H;
-        if total > bounds.height && bounds.height > 0.0 {
-            let thumb_h = (bounds.height / total * bounds.height).max(20.0);
-            let thumb_y = bounds.y + (offset / (total - bounds.height)) * (bounds.height - thumb_h);
-            renderer.fill_quad(
-                Quad {
-                    bounds: Rectangle {
-                        x: bounds.x + bounds.width - 6.0,
-                        y: thumb_y,
-                        width: 4.0,
-                        height: thumb_h,
-                    },
-                    border: Border {
-                        radius: 2.0.into(),
-                        ..Border::default()
-                    },
-                    shadow: Shadow::default(),
-                    snap: true,
-                },
-                Color {
-                    a: 0.3,
-                    ..palette.background.base.text
-                },
-            );
-        }
+        tree.state.downcast_ref::<State>().sb.draw(
+            &self.scroll_spec(bounds),
+            renderer,
+            4.0,
+            2.0,
+            Color {
+                a: 0.3,
+                ..palette.background.base.text
+            },
+        );
     }
 }
 
