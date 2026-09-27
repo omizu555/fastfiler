@@ -9,6 +9,42 @@ SKILL.md の規約へ昇格させたら、その行末に「→ SKILL 反映済�
 
 ---
 
+## 2026-09-27 ui_smoke の env 共有は「テスト全体を Mutex で直列化」
+
+- (同日追記) **根本対処は env をやめて引数で渡す** — `app::boot_with(BootOptions)`
+  で起動先・検証モードを直接指定すれば並列に戻せる (11s → 5.7s)。残る
+  グローバル (APPDATA / hotkeys) だけ RwLock の write、他は read で共存させる。
+- Simulator は view を作り直すと widget 状態 (tree state) を持ち越せない —
+  「操作の途中でデータが変わる」系は、状態機械 (ScrollbarState 等) を
+  `Shell::new(&mut vec)` で直接叩く単体テストにする。
+
+- **cargo test はテストを並列スレッドで走らせるが env はプロセス共有** —
+  FASTFILER_OPEN / APPDATA を set_var するテスト同士が上書きし合い、稀に
+  「別フォルダで起動 → コピー先が違う」形で落ちる。boot 以外 (セッション保存) でも
+  env を読むので、`env_lock()` をテスト先頭で取り**最後まで保持**する。
+  poison は `unwrap_or_else(|e| e.into_inner())` で無視して後続を走らせる。
+- **グローバル設定 (hotkeys::reload 等) を変えるテストは Drop ガードで戻す** —
+  panic 時も戻る。ガードは env_lock の後に宣言する (drop は逆順 = ロック保持中に復元)。
+
+## 2026-09-27 直描きウィジェットのホバー表現は「状態フラグ + 変化時 request_redraw」
+
+- **iced 0.14 はカーソル移動だけでは自前ウィジェットを再描画しない** — draw で
+  cursor を見てホバー色を変えても反映が遅れる/残る。State にホバーフラグを持ち、
+  CursorMoved / CursorLeft で値が変わったときだけ `shell.request_redraw()` する。
+- **描画とヒットテストは同じ幾何構造体から出す** (widgets/scrollbar.rs の
+  VScrollbar)。別々に計算すると「見えている位置と掴める位置がずれる」。
+  純計算部分は core へ (ScrollGeom)、x ヒットテスト・入力状態・描画は iced 側で
+  共通化し、ウィジェットは update 冒頭で委譲 → 消費なら return の 1 行にする。
+- **押し続けリピート (ページ送り等) は `shell.request_redraw_at(t)` +
+  `window::Event::RedrawRequested(now)` で駆動できる** — タイマーも
+  Subscription も不要。Simulator でも RedrawRequested を流せば検証できるが、
+  **イベントの時刻は流す直前に生成する** (Simulator 生成がフォント読込で
+  数秒かかり、事前生成した Instant が押下時刻より前になる — 単独では通り
+  全体実行でだけ落ちる)。
+- **自前ウィジェットは Simulator に単体で載せられる**
+  (`Simulator::with_size(Settings::default(), size, FileList::new(..., |e| e))`)。
+  アプリ全体を boot するより速く、座標も決め打ちできる。
+
 ## 2026-09-02 iced text_input の修飾キーは「生成後に受けた ModifiersChanged」が全て
 
 - **修飾キーを押したままショートカットで text_input を生成すると、直後の

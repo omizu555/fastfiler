@@ -1004,3 +1004,46 @@ iced 製ファイラの実運用規模感 / GPUI との定量比較。
 - 検索バー表示中にもう一度 Ctrl+F で閉じる (開く → 貼り付け → Ctrl+F で消す
   操作連鎖)。SearchClose と同じ経路 (実行中検索の停止・スクロール復元込み)。
   core テスト +1。
+
+### 2026-09-27 — スクロールバーのドラッグ操作 (実機要望)
+- ファイル一覧 / ツリーのスクロールバーは描画のみで掴めなかった。
+- 幾何と操作解釈は core `scrollbar::ScrollGeom` (純ロジック: つまみ位置 /
+  ドラッグ逆算 / ページ送り判定)。iced 側 `widgets/scrollbar.rs` は
+  `Spec` (配置) + `ScrollbarState` (つかみ / ページ送り押し続け / ホバー) +
+  描画を持ち、FileList / TreeList は update 冒頭で委譲するだけ (消費したら return)。
+- 操作は Windows 標準: つまみドラッグ、トラック押下で 1 ページ送り
+  (400ms 後から 50ms 間隔でリピート、つまみがカーソルに達したら停止。
+  request_redraw_at + RedrawRequested で駆動)。判定幅は描画より広い
+  (一覧 12px / ツリー 10px)。ホバー判定は x が判定幅に入ったときだけ幾何を作る。
+  窓外 (CursorLeft) で操作破棄。スクロール確定は既存 Scrolled(offset) 経由。
+- テスト: core 6 本 (幾何 / ドラッグ / ページ送り停止) + iced 単体 2 本 +
+  ui_smoke 4 本 (つまみドラッグ→離す / 窓外破棄 / ページ送り+リピート /
+  内容が収まるときは行に届く)。
+- 既知: ui_smoke の external_right_drop_copies_real_file は FASTFILER_OPEN を
+  並列テスト間で共有しており稀に落ちる (本変更と無関係・未対処)。
+  → 同日対処 (下記)。
+
+### 2026-09-27 — テスト基盤の整備 (改善提案の対処)
+- ui_smoke: App を起動する 15 テストを `env_lock()` (プロセス全体の Mutex、
+  テスト終了まで保持) で直列化。FASTFILER_OPEN はセッション保存時にも読まれる
+  ため set_var + boot だけの排他では足りない。search_shortcut_opens_search_bar は
+  APPDATA / ホットキーを Drop ガードで既定に戻す (従来は Ctrl+K 割当のまま
+  後続へ漏れていた)。ui_smoke は 3.6s → 約 11s (直列化のため)。
+- ui_smoke のマウスイベント組み立てを mv / press / release /
+  press_btn / release_btn に共通化。ツリー側スクロールバーの ui_smoke 2 本追加
+  (つまみドラッグ / トラック押し続けリピート)。ui_smoke 21 本 × 3 回連続 green。
+- core format.rs の assert_eq!(.., true) を assert! に。self-review の clippy に
+  `--tests` を追加 (SKILL.md)。core / iced / win で -D warnings 通過。
+
+### 2026-09-27 — 起動条件の引数化とテスト並列化の復帰 (改善提案の対処)
+- `app::BootOptions { start, persist_session }` + `app::boot_with(opts)` を新設。
+  `boot()` は `BootOptions::from_env()` (FASTFILER_OPEN → 起動先 + 検証モード) を
+  渡すだけ (本番挙動は不変)。FASTFILER_OPEN の二役 (起動先 / セッション抑止) を
+  分離し、セッション保存の抑止は App.persist_session で判定 (env を再読込しない)。
+- ui_smoke は `boot_at(path)` で起動 (env 不使用)。ロックは RwLock に変え、
+  グローバル設定 (APPDATA / ホットキー) を書き換える search_shortcut だけ
+  exclusive、他は shared (並列)。ui_smoke 約 11s → 約 5.7s。
+- 自前 widget の Simulator 駆動を `drive(size, widget, steps)` に共通化。
+- 操作中の行数変化テスト 2 本 (iced 単体 — ScrollbarState に Spec を差し替えて
+  流す): ドラッグ中 / ページ送り押し続け中に内容が縮んでも範囲内、収まれば
+  発行なし、離せば通常へ。実機起動 (FASTFILER_OPEN + AUTOCLOSE) で WINDOW_OK 確認。
