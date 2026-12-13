@@ -11,6 +11,7 @@
 //!    「新しい完全版」のどちらかになり、中途半端な状態が存在しない。
 //! 2. **バックアップ + フォールバック**: 置換前に直前の正常版を `*.bak` へ複製。
 //!    読み込み時は本体が壊れていれば `*.bak` を試す。
+//! 3. **同じ内容は書かない**: `*.bak` を「1 つ前の内容」のまま保つ。
 
 use std::path::{Path, PathBuf};
 
@@ -35,6 +36,12 @@ pub fn config_dir() -> Option<std::path::PathBuf> {
 pub fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     use std::fs;
     use std::io::Write;
+
+    // 0. 内容が同じなら何もしない。書き直すと .bak まで今の内容になって 1 つ前の
+    //    状態が失われ、保存先を監視している側にも無用な変化が伝わる。
+    if fs::read(path).is_ok_and(|cur| cur == contents.as_bytes()) {
+        return Ok(());
+    }
 
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
@@ -120,6 +127,28 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(with_suffix(&p, ".bak")).unwrap(),
             "v1"
+        );
+    }
+
+    /// 同じ内容を書くと .bak まで今の内容になり、1 つ前の状態が失われる。
+    /// 保存先を監視している側 (FastFiler 自身も) に無用な変化を知らせないためでもある。
+    #[test]
+    fn writing_the_same_contents_leaves_the_files_alone() {
+        let p = scratch_dir("same").join("session.json");
+        write_atomic(&p, "v1").unwrap();
+        write_atomic(&p, "v2").unwrap();
+        let before = std::fs::metadata(&p).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        write_atomic(&p, "v2").unwrap();
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().modified().unwrap(),
+            before,
+            "本体を書き直さない"
+        );
+        assert_eq!(
+            std::fs::read_to_string(with_suffix(&p, ".bak")).unwrap(),
+            "v1",
+            ".bak は 1 つ前の内容のまま"
         );
     }
 

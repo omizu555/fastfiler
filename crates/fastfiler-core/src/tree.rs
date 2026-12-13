@@ -207,7 +207,7 @@ impl TreeState {
     }
 
     /// 現在地への追従 (F-803): 祖先を展開し、未ロードの子を読み込み要求、
-    /// reveal_ix を立てる。フォルダ移動のたびに update_app から呼ばれる。
+    /// reveal_ix を立てる。現在地が変わるたびに update_app から呼ばれる。
     pub fn reveal(&mut self, path: &Path) -> Vec<Effect> {
         self.current = Some(path.to_path_buf());
         let mut effects = Vec::new();

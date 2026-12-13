@@ -117,8 +117,26 @@ pub enum TabMsg {
 /// アプリ全体の入力を処理する。ペイン宛はロック状態を添えて `update_pane` へ委譲し、
 /// ロックタブからの `OpenTabFor` はここで新タブに展開する (F-104)。
 pub fn update_app(m: &mut AppModel, msg: AppMsg) -> Vec<Effect> {
-    let fx = dispatch(m, msg);
+    let mut fx = dispatch(m, msg);
     open_waiting_dialog(m);
+    fx.extend(follow_location(m));
+    fx
+}
+
+/// ツリーをフォーカスペインの現在地へ追従させ、UNC は自動登録する (F-802/F-803)。
+/// 場所が変わったときだけ動く — 読み直しのたびに追従すると、ユーザーが閉じたノードや
+/// 登録解除したサーバが、フォルダの中身が変わっただけで戻ってしまう。
+fn follow_location(m: &mut AppModel) -> Vec<Effect> {
+    let path = &m.panes[m.focused_pane()].cur_path;
+    if m.tree.current.as_ref() == Some(path) {
+        return vec![];
+    }
+    let path = path.clone();
+    let registered = m.tree.register_unc(&path);
+    let mut fx = m.tree.reveal(&path);
+    if registered {
+        fx.push(Effect::ScheduleSessionSave);
+    }
     fx
 }
 
@@ -182,18 +200,14 @@ fn dispatch(m: &mut AppModel, msg: AppMsg) -> Vec<Effect> {
                 }
             }
             let locked = tix.map(|t| m.tabs[t].locked).unwrap_or(false);
-            let structural = matches!(pmsg, PaneMsg::ColResized { .. });
+            let col_resized = matches!(pmsg, PaneMsg::ColResized { .. });
+            let (old_path, old_tabs) = (m.panes[id].cur_path.clone(), m.tabs.len());
             let effects = update_pane(&mut m.panes[id], id, locked, pmsg);
             let mut out = expand_effects(m, effects);
-            // パス変更 (LoadDir) と列幅はセッション保存対象 (800ms デバウンス)。
-            // フォーカスペインの移動はツリーを追従させ、UNC は自動登録する (F-802/F-803)
-            if structural || out.iter().any(|e| matches!(e, Effect::LoadDir { .. })) {
-                if out.iter().any(|e| matches!(e, Effect::LoadDir { .. })) {
-                    let path = m.panes[m.focused_pane()].cur_path.clone();
-                    m.tree.register_unc(&path);
-                    let tree_fx = m.tree.reveal(&path);
-                    out.extend(tree_fx);
-                }
+            // セッション保存の対象は列幅・パス・タブの変化 (800ms デバウンス)。
+            // LoadDir の有無で決めてはいけない — 同じフォルダの読み直しでも出るため、
+            // 保存先フォルダを開いていると「保存 → 監視 → 読み直し → 保存」が止まらない
+            if col_resized || m.panes[id].cur_path != old_path || m.tabs.len() != old_tabs {
                 out.push(Effect::ScheduleSessionSave);
             }
             out
@@ -569,6 +583,7 @@ fn tab_of(m: &AppModel, id: PaneId) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain_event::DomainEvent;
     use crate::msg::PaneMsg;
     use crate::transfer::TransferOp;
 
@@ -584,6 +599,8 @@ mod tests {
             None,
             false,
         )];
+        // 起動後と同じく、ツリーは現在地に追従済み
+        follow_location(&mut m);
         m
     }
 
@@ -644,6 +661,130 @@ mod tests {
         assert!(fx.iter().any(|e| matches!(e, Effect::LoadDir { .. })));
         // 新タブはロックされていない
         assert!(!m.tabs[1].locked);
+    }
+
+    /// ツリーで手で閉じたフォルダは、読み直しでは開き直さない。
+    #[test]
+    fn rereading_keeps_the_tree_as_the_user_left_it() {
+        let mut m = model();
+        let root = PathBuf::from("C:\\");
+        let id = m.focused_pane();
+        update_app(&mut m, AppMsg::Pane(id, PaneMsg::Reload));
+        assert!(m.tree.expanded.contains(&root), "最初は現在地まで開く");
+        update_app(&mut m, AppMsg::Tree(TreeMsg::Toggle(root.clone())));
+        update_app(&mut m, AppMsg::Pane(id, PaneMsg::Reload));
+        assert!(!m.tree.expanded.contains(&root), "閉じたまま");
+
+        // 移動すれば、また現在地まで開く
+        update_app(&mut m, AppMsg::Focused(PaneMsg::RowDoubleClicked { ix: 0 }));
+        assert!(m.tree.expanded.contains(&root));
+    }
+
+    /// F-803: ツリーは「今いる場所」を指す。場所が変わる操作すべてで追従する。
+    #[test]
+    fn tree_follows_the_current_location() {
+        let here = |m: &AppModel| m.tree.current.clone().unwrap();
+        let (a, b) = (PathBuf::from("C:\\root"), PathBuf::from("D:\\work\\x"));
+        let mut m = model();
+        let first = m.focused_pane();
+        let fx = update_app(&mut m, AppMsg::Tab(TabMsg::OpenFor(b.clone())));
+        assert_eq!(here(&m), b, "新しいタブ");
+        assert!(fx
+            .iter()
+            .any(|e| matches!(e, Effect::LoadTreeChildren { .. })));
+        update_app(&mut m, AppMsg::Tab(TabMsg::Select(0)));
+        assert_eq!(here(&m), a, "タブの切り替え");
+        update_app(&mut m, AppMsg::Tab(TabMsg::Next));
+        assert_eq!(here(&m), b, "次のタブ");
+        update_app(&mut m, AppMsg::Tab(TabMsg::Close(1)));
+        assert_eq!(here(&m), a, "タブを閉じた");
+
+        // 分割した別のペインへ移る
+        update_app(&mut m, AppMsg::Tab(TabMsg::SplitPane(first, SplitDir::Row)));
+        let second = m.focused_pane();
+        navigate(&mut m.panes[second], second, b.clone());
+        update_app(&mut m, AppMsg::Pane(first, PaneMsg::BlankPressed));
+        assert_eq!(here(&m), a, "クリックしたペイン");
+        update_app(&mut m, AppMsg::Tab(TabMsg::CycleFocus));
+        assert_eq!(here(&m), b, "F6");
+    }
+
+    /// 一覧から外したサーバは、読み直しでは戻らない。開き直せば戻り、保存もされる。
+    #[test]
+    fn removed_server_comes_back_only_when_opened_again() {
+        let mut m = model();
+        let unc = PathBuf::from("\\\\nas\\media");
+        update_app(&mut m, AppMsg::Tab(TabMsg::OpenFor(unc.clone())));
+        assert_eq!(m.tree.unc_shares.len(), 1);
+        update_app(&mut m, AppMsg::Tree(TreeMsg::RemoveServer("nas".into())));
+        update_app(&mut m, AppMsg::Focused(PaneMsg::Reload));
+        assert!(m.tree.unc_shares.is_empty(), "読み直し");
+        update_app(&mut m, AppMsg::Tab(TabMsg::Select(0)));
+        let fx = update_app(&mut m, AppMsg::Tab(TabMsg::Select(1)));
+        assert_eq!(m.tree.unc_shares.len(), 1);
+        assert!(saves(&fx));
+    }
+
+    fn saves(fx: &[Effect]) -> bool {
+        fx.iter().any(|e| matches!(e, Effect::ScheduleSessionSave))
+    }
+
+    fn loads(fx: &[Effect]) -> bool {
+        fx.iter().any(|e| matches!(e, Effect::LoadDir { .. }))
+    }
+
+    /// 保存先フォルダを開いていると「保存 → 監視が変化を検知 → 読み直し → 保存」の
+    /// 輪になるため、読み直しだけでは保存を予約しない。
+    #[test]
+    fn rereading_the_same_folder_does_not_schedule_a_save() {
+        let mut m = model();
+        let id = m.focused_pane();
+        let changed = DomainEvent::FsChange {
+            path: "C:\\root".into(),
+        };
+        let fx = update_app(&mut m, AppMsg::Pane(id, PaneMsg::Domain(changed)));
+        let Some(Effect::Debounce { seq, .. }) = fx.first() else {
+            panic!("監視の変化は読み直しを予約する: {fx:?}");
+        };
+        let fx = update_app(&mut m, AppMsg::Pane(id, PaneMsg::ReloadTick(*seq)));
+        assert!(loads(&fx));
+        assert!(!saves(&fx), "監視による読み直し");
+
+        let fx = update_app(&mut m, AppMsg::Pane(id, PaneMsg::Reload));
+        assert!(loads(&fx));
+        assert!(!saves(&fx), "F5");
+    }
+
+    #[test]
+    fn moving_to_another_folder_schedules_a_save() {
+        let mut m = model();
+        let fx = update_app(&mut m, AppMsg::Focused(PaneMsg::RowDoubleClicked { ix: 0 }));
+        assert!(saves(&fx), "フォルダを開いた");
+        let fx = update_app(&mut m, AppMsg::Focused(PaneMsg::GoBack));
+        assert!(saves(&fx), "戻った");
+
+        m.tabs[0].locked = true;
+        let id = m.focused_pane();
+        m.panes[id].entries = model().panes.values().next().unwrap().entries.clone();
+        let fx = update_app(&mut m, AppMsg::Focused(PaneMsg::RowDoubleClicked { ix: 0 }));
+        assert_eq!(m.tabs.len(), 2);
+        assert!(saves(&fx), "ロックタブから新しいタブで開いた");
+    }
+
+    /// 開けなかったフォルダのまま保存が残ると、次の起動でそのフォルダを開こうとする。
+    #[test]
+    fn returning_from_an_unreadable_folder_schedules_a_save() {
+        let mut m = model();
+        let id = m.focused_pane();
+        m.panes[id].loaded_path = Some(PathBuf::from("C:\\root"));
+        update_app(&mut m, AppMsg::Focused(PaneMsg::RowDoubleClicked { ix: 0 }));
+        let failed = PaneMsg::LoadFailed {
+            generation: m.panes[id].load_gen,
+            error: "x".into(),
+        };
+        let fx = update_app(&mut m, AppMsg::Pane(id, failed));
+        assert_eq!(m.panes[id].cur_path, PathBuf::from("C:\\root"));
+        assert!(saves(&fx));
     }
 
     #[test]
@@ -1070,6 +1211,7 @@ mod tests {
     fn external_right_drop_menu_executes_copy_and_move() {
         // 再現: エクスプローラからの右ボタンドロップ → チューザー → 転送実行
         let mut m = AppModel::new(std::path::PathBuf::from(r"C:\dest"));
+        follow_location(&mut m); // 起動後と同じく追従済み
         let pane = m.focused_pane();
         let fx = update_app(
             &mut m,
