@@ -41,7 +41,8 @@ iced 移行 ([ADR 0012](./adr/0012-migrate-floem-to-gpui.md)) 後の現況。
 右ボタンメニュー) / 右クリックメニュー + ユーザーコマンド + Shift+右クリックの
 シェルメニュー / テーマ (プリセット + カスタム JSON) / スタイル / フォント設定 /
 ホットキー設定 / セッション永続化 / 多重起動防止 /
-矩形 (ラバーバンド) 選択・空白クリック/Esc で選択解除
+矩形 (ラバーバンド) 選択・空白クリック/Esc で選択解除 /
+文字キージャンプ / 名前の自然順
 
 **未実装・残タスク** (**2026-06-09 時点で下記の機能追加系はしばらく凍結** —
 [IDEAS.md](./IDEAS.md) / [plan/2026-06-07-feature-ideas.md](./plan/2026-06-07-feature-ideas.md) の凍結メモ参照):
@@ -49,7 +50,6 @@ iced 移行 ([ADR 0012](./adr/0012-migrate-floem-to-gpui.md)) 後の現況。
 - 部分成功した移動ジョブの Undo 記録 (domain の per-item 成否が必要 —
   [plan/2026-06-07-adr-reconciliation.md](./plan/2026-06-07-adr-reconciliation.md) §2)
 - ペイン内ツリー (ADR 0012 の未対応リスト最後の 1 件)
-- ファイル名インクリメンタルサーチ (IDEAS #3 — floem 版から再実装待ち) 〔凍結〕
 - パネルプリセット (IDEAS #10) / Spring-loaded folder (IDEAS #17) /
   パフォーマンス計測パネル (IDEAS #22) / ASCII ツリーエクスポートの UI 配線 (IDEAS #24) 〔凍結〕
 

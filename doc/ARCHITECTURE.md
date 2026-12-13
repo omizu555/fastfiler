@@ -13,7 +13,7 @@ fastfiler/
 ├── .cargo/config.toml          check-revoke=false (社内網などの失効チェック回避)
 ├── crates/
 │   ├── fastfiler-domain/       OS / GUI 非依存のロジック (lib) — floem 時代から無改造
-│   │   └── src/                fs / file_ops / file_jobs / watcher / search /
+│   │   └── src/                fs / file_ops / file_jobs / trash / watcher / search /
 │   │                           shell / icons / win_clipboard / ole_dnd / undo ほか
 │   ├── fastfiler-core/         状態遷移 (Elm 型 update、I/O なし、単体テスト対象)
 │   ├── fastfiler-win/          Win32 相互運用 (OLE D&D / フォント列挙 / 多重起動)
