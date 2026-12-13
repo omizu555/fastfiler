@@ -32,6 +32,9 @@ pub struct Entry {
     /// 拡張子 (小文字、ドットなし)。
     pub ext: Option<Box<str>>,
     pub hidden: bool,
+    /// 一覧内での名前順の順位。エクスプローラーと同じ順序は OS の照合機能が要るため
+    /// 読み込み側 (GUI 層) が付ける。0 = 未設定 (名前の文字コード順で代替)。
+    pub name_rank: u32,
     // ---- 前計算 (表示・ソート用) ----
     pub name_lower: Box<str>,
     pub size_text: Box<str>,
@@ -65,6 +68,7 @@ impl Entry {
             modified,
             ext,
             hidden,
+            name_rank: 0,
             name_lower,
             size_text,
             modified_text,
@@ -118,14 +122,16 @@ pub fn entry_cmp(a: &Entry, b: &Entry, sort: SortState) -> std::cmp::Ordering {
     if dir_ord != Ordering::Equal {
         return dir_ord;
     }
+    let by_name = || {
+        a.name_rank
+            .cmp(&b.name_rank)
+            .then_with(|| a.name_lower.cmp(&b.name_lower))
+    };
     let ord = match sort.col {
-        Column::Name => a.name_lower.cmp(&b.name_lower),
+        Column::Name => by_name(),
         Column::Modified => a.modified.cmp(&b.modified),
         Column::Size => a.size.cmp(&b.size),
-        Column::Type => a
-            .ext
-            .cmp(&b.ext)
-            .then_with(|| a.name_lower.cmp(&b.name_lower)),
+        Column::Type => a.ext.cmp(&b.ext).then_with(by_name),
     };
     if sort.asc {
         ord
@@ -153,6 +159,8 @@ pub enum Overlay {
     /// 仮想ファイル貼り付け (RDP/Outlook) の同名衝突ダイアログ。ボタンは
     /// Conflict と同じ PaneMsg::Conflict(choice) で確定する。
     VirtualConflict { plan: crate::transfer::VirtualPlan },
+    /// ごみ箱に入らない項目を完全に削除してよいかの確認。
+    DeleteForever { paths: Vec<std::path::PathBuf> },
     /// 右ボタン D&D のドロップメニュー (F-605)。
     DropMenu {
         items: Vec<crate::menu::MenuItem>,
@@ -212,10 +220,31 @@ pub struct JobStatus {
     pub id: u64,
     pub kind: String,
     pub done_files: u64,
+    /// 0 = まだ数えている。
     pub total_files: u64,
     pub done_bytes: u64,
     pub total_bytes: u64,
     pub current: String,
+}
+
+impl JobStatus {
+    /// フッタの進捗表示。
+    pub fn summary(&self) -> String {
+        let label = match self.kind.as_str() {
+            "move" => "移動中",
+            "delete" => "削除中",
+            _ => "コピー中",
+        };
+        let count = if self.total_files == 0 {
+            format!("{} 件 (全体を計算中)", self.done_files)
+        } else {
+            format!("{}/{}", self.done_files, self.total_files)
+        };
+        let name = Path::new(&self.current)
+            .file_name()
+            .map_or(self.current.as_str().into(), |n| n.to_string_lossy());
+        format!("{label}: {count} — {name}")
+    }
 }
 
 /// 1 ペインの一覧状態 (Phase 1〜2 スコープ)。
@@ -251,9 +280,14 @@ pub struct PaneState {
     /// 修飾なしで選択済み行を押下したとき、単一選択への確定を Release まで
     /// 保留している行 (エクスプローラ準拠 — 複数選択のままドラッグを始めるため)。
     pub pending_click: Option<usize>,
+    /// 文字キージャンプの入力途中の文字列 (小文字) と最後の打鍵時刻 ms。
+    pub typed: (String, u64),
     /// 現在 `entries` に表示している一覧のパス (Loaded 時に確定)。
     /// 移動先の読み込みに失敗したとき、ここへ cur_path を戻す。
     pub loaded_path: Option<PathBuf>,
+    /// 最後に分かった空き容量と、それを調べたパス。表示は `disk_free()` を使う
+    /// (別ドライブの値を出さないため)。
+    pub free_space: Option<(PathBuf, u64)>,
     // ---- ビュー幾何 (スクロールは core が所有し、単体テスト可能にする) ----
     /// 列幅 [更新日時, サイズ, 種類] px (F-402。名前列が残りを吸収)。
     pub col_widths: [f32; 3],
@@ -281,6 +315,11 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
+/// 同じドライブ (または同じ共有フォルダ) のパスか。
+pub fn same_drive(a: &Path, b: &Path) -> bool {
+    a.components().next() == b.components().next()
+}
+
 impl PaneState {
     pub fn new(cur_path: PathBuf) -> Self {
         Self {
@@ -302,7 +341,9 @@ impl PaneState {
             anchor: None,
             pending_cursor_name: None,
             pending_click: None,
+            typed: Default::default(),
             loaded_path: None,
+            free_space: None,
             col_widths: DEFAULT_COL_WIDTHS,
             scroll_offset: 0.0,
             viewport_h: 0.0,
@@ -322,6 +363,40 @@ impl PaneState {
     /// 検索結果リストを表示中か。
     pub fn showing_search(&self) -> bool {
         self.search.as_ref().is_some_and(|s| s.showing)
+    }
+
+    /// フッタの既定表示 (項目数と、選択中なら個数と合計サイズ)。
+    pub fn footer_summary(&self) -> String {
+        let mut s = format!("{} 項目", self.entries.len());
+        if self.selected.is_empty() {
+            return s;
+        }
+        s += &format!(" / {} 個を選択", self.selected.len());
+        if self.showing_search() {
+            return s; // 検索結果の行はサイズを持たない
+        }
+        let (mut files, mut bytes) = (0, 0u64);
+        for e in self.selected.iter().filter_map(|&i| self.entries.get(i)) {
+            if !e.is_dir {
+                files += 1;
+                bytes += e.size;
+            }
+        }
+        if files > 0 {
+            let note = if files < self.selected.len() {
+                "、フォルダを除く"
+            } else {
+                ""
+            };
+            s += &format!(" ({}{note})", format::human_size(bytes));
+        }
+        s
+    }
+
+    /// 表示中フォルダのあるドライブの空き容量 (まだ分からなければ None)。
+    pub fn disk_free(&self) -> Option<u64> {
+        let (path, bytes) = self.free_space.as_ref()?;
+        same_drive(path, &self.cur_path).then_some(*bytes)
     }
 
     /// スクロール可能量の上限。
@@ -404,6 +479,34 @@ mod tests {
         );
         let names: Vec<_> = v.iter().map(|x| x.name.as_ref()).collect();
         assert_eq!(names, ["a.txt", "c.txt", "b.zip"]);
+    }
+
+    #[test]
+    fn footer_shows_total_size_of_selected_files() {
+        let file = |n: &str, size| Entry::new(n.into(), false, size, 0, None, false);
+        let mut p = PaneState::new(PathBuf::from("C:\\"));
+        p.entries = vec![e("d", true), file("a", 1024), file("b", 512), file("c", 0)];
+        assert_eq!(p.footer_summary(), "4 項目");
+        p.selected = [1, 2].into();
+        assert_eq!(p.footer_summary(), "4 項目 / 2 個を選択 (1.5 KB)");
+        // フォルダの中身は数えないので、含むときはそう書く
+        p.selected = [0, 1].into();
+        assert_eq!(
+            p.footer_summary(),
+            "4 項目 / 2 個を選択 (1.0 KB、フォルダを除く)"
+        );
+        p.selected = [0].into();
+        assert_eq!(p.footer_summary(), "4 項目 / 1 個を選択");
+        p.selected = [3].into();
+        assert_eq!(p.footer_summary(), "4 項目 / 1 個を選択 (0 B)");
+        // 検索結果の行はサイズを持たない (選択番号も一覧のものではない)
+        p.selected = [1].into();
+        p.search = Some(SearchUi {
+            showing: true,
+            hits: vec![file("x", 0), file("y", 0)],
+            ..Default::default()
+        });
+        assert_eq!(p.footer_summary(), "4 項目 / 1 個を選択");
     }
 
     #[test]

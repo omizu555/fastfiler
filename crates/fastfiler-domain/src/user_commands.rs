@@ -449,7 +449,7 @@ mod tests {
         let malicious = format!("x&echo PWNED>{}", marker.display());
         let mut c = build_shell_command(
             tool.to_str().unwrap(),
-            &[malicious.clone()],
+            std::slice::from_ref(&malicious),
             dir.to_str().unwrap(),
         );
         let _ = c.status();
@@ -469,7 +469,7 @@ mod tests {
         // 攻撃シナリオ: `code` に `C:\d\x&calc.exe` を渡しても & が
         // コマンド区切りにならないこと。組み立てた cmd /c 行を検証する。
         let exec = "code";
-        let args = vec!["C:\\d\\x&calc.exe".to_string()];
+        let args = ["C:\\d\\x&calc.exe".to_string()];
         // build_shell_command 内部と同じ手順で payload を再現。
         let mut inner = cmd_quote(exec);
         inner.push(' ');

@@ -81,6 +81,47 @@ impl PaneState {
         self.ensure_cursor_visible();
     }
 
+    /// 文字キージャンプで、続けて打ったとみなす間隔。
+    const TYPE_AHEAD_MS: u64 = 1000;
+
+    /// 打った文字で始まる行へカーソルを移す (大文字小文字は区別しない)。
+    /// 間を空けずに打つと文字列として絞り込み、同じ文字の連打は次の候補へ進む。
+    pub fn type_ahead(&mut self, text: &str, at_ms: u64) {
+        let (typed, last) = &mut self.typed;
+        if at_ms.saturating_sub(*last) > Self::TYPE_AHEAD_MS {
+            typed.clear();
+        }
+        if typed.is_empty() && text.trim().is_empty() {
+            return; // 空白は入力の途中でだけ文字として扱う
+        }
+        typed.push_str(&text.to_lowercase());
+        *last = at_ms;
+
+        let first = typed.chars().next().map_or(0, char::len_utf8);
+        let repeated = typed
+            .as_bytes()
+            .chunks(first)
+            .all(|c| c == &typed.as_bytes()[..first]);
+        // 1 文字目と連打は次の行から、絞り込みは今の行から探す (末尾まで行ったら先頭へ)
+        let (needle, skip) = if repeated {
+            (&typed[..first], 1)
+        } else {
+            (&typed[..], 0)
+        };
+        let rows = match &self.search {
+            Some(s) if s.showing => &s.hits,
+            _ => &self.entries,
+        };
+        let start = self.cursor.map_or(0, |c| c + skip);
+        let hit = (0..rows.len())
+            .map(|i| (start + i) % rows.len())
+            .find(|&ix| rows[ix].name_lower.starts_with(needle));
+        if let Some(ix) = hit {
+            self.click_row(ix, false, false);
+            self.ensure_cursor_visible();
+        }
+    }
+
     /// 全選択 (Ctrl+A)。GPUI 版 pane.rs:672 と同じく anchor=0、
     /// カーソル未設定なら 0 行目に置く (直後の Shift+移動が先頭起点になる)。
     pub fn select_all(&mut self) {

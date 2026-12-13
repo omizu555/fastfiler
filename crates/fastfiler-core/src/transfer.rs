@@ -4,14 +4,72 @@
 //! - 衝突ダイアログは [上書き] [別名で保存] [キャンセル] の 3 択、複数件は一括適用
 //! - 別名は `名前 (2).拡張子` の連番 (空きが出るまで 2,3,… と進める)
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+
+/// フォルダ内の名前の集合。Windows のファイル名と同じく**大文字小文字を区別しない**
+/// (区別すると `Report.txt` がある所へ `report.txt` を確認なしで上書きしてしまう)。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NameSet(HashSet<String>);
+
+impl NameSet {
+    // 小文字化は文脈依存 (語末の Σ → ς) で同じ名前が食い違うため大文字へ揃える
+    fn key(name: &str) -> String {
+        name.to_uppercase()
+    }
+
+    pub fn contains(&self, name: &str) -> bool {
+        self.0.contains(&Self::key(name))
+    }
+
+    /// 追加できたら true (既に同じ名前があれば false)。
+    pub fn insert(&mut self, name: &str) -> bool {
+        self.0.insert(Self::key(name))
+    }
+}
+
+impl<S: AsRef<str>> Extend<S> for NameSet {
+    fn extend<I: IntoIterator<Item = S>>(&mut self, names: I) {
+        self.0
+            .extend(names.into_iter().map(|n| Self::key(n.as_ref())));
+    }
+}
+
+impl<S: AsRef<str>> FromIterator<S> for NameSet {
+    fn from_iter<I: IntoIterator<Item = S>>(names: I) -> Self {
+        let mut set = Self::default();
+        set.extend(names);
+        set
+    }
+}
+
+/// パス比較用に大文字小文字の違いを消す。
+fn fold_case(p: &Path) -> PathBuf {
+    PathBuf::from(p.to_string_lossy().to_uppercase())
+}
+
+/// 貼り付け / ドロップの元に、宛先フォルダ自身かその親が含まれるか。
+/// 実行すると自分の中へ自分を入れ続けて終わらないため、呼び出し側で拒否する
+/// (junction 経由の遠回りは domain の `copy_tree::refuse_nesting` が止める)。
+pub fn nests_into_itself(sources: &[PathBuf], dest: &Path) -> bool {
+    let dest = fold_case(dest);
+    sources.iter().any(|src| dest.starts_with(fold_case(src)))
+}
+
+/// 大文字小文字を無視して同じフォルダの中にあるか。
+pub fn is_directly_in(src: &Path, dir: &Path) -> bool {
+    src.parent()
+        .is_some_and(|parent| fold_case(parent) == fold_case(dir))
+}
 
 /// 転送の種別。clipboard の op ("copy"/"cut") から決まる。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferOp {
     Copy,
     Move,
+    /// 外部 (エクスプローラ) から持ち込まれた移動。受信側が元を動かすと、ドラッグ
+    /// 直後のエクスプローラーが掴んでいて失敗するため、元を残して写し、成功したら消す。
+    ExternalMove,
 }
 
 /// 1 転送項目。`to_name` は宛先フォルダ直下のファイル名 (別名解決で変わり得る)。
@@ -21,13 +79,25 @@ pub struct TransferItem {
     pub to_name: String,
 }
 
-/// 衝突解決前の転送計画。conflicts は items のうち宛先に同名が存在する index。
+/// 衝突解決前の転送計画。conflicts は items のうち同名が既にある
+/// (宛先にある / 同じ転送の先の項目と重なる) index。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TransferPlan {
     pub op: TransferOp,
     pub dest: PathBuf,
     pub items: Vec<TransferItem>,
     pub conflicts: Vec<usize>,
+    /// 宛先に既にある名前。宛先は表示中フォルダとは限らない (フォルダ行への
+    /// ドロップ) ため、解決時に使えるよう計画と一緒に持つ。
+    pub existing: NameSet,
+}
+
+/// ドロップで頼まれた転送 (宛先の中身を調べる前)。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DropRequest {
+    pub op: TransferOp,
+    pub paths: Vec<PathBuf>,
+    pub dest: PathBuf,
 }
 
 /// 衝突ダイアログの選択肢。
@@ -46,30 +116,30 @@ pub fn plan_transfer(
     op: TransferOp,
     sources: &[PathBuf],
     dest: &Path,
-    existing_names: &BTreeSet<String>,
+    existing: NameSet,
 ) -> TransferPlan {
     let mut items = Vec::new();
     let mut conflicts = Vec::new();
-    // 自己複製の連番は「既存名 + 本バッチで確定した名前」と衝突しないように振る
-    let mut taken: BTreeSet<String> = existing_names.clone();
+    // 既存名 + この転送で確定した名前
+    let mut taken = existing.clone();
     for src in sources {
         let Some(name) = src.file_name().map(|s| s.to_string_lossy().to_string()) else {
             continue;
         };
-        if src.parent() == Some(dest) {
-            if op == TransferOp::Move {
+        if is_directly_in(src, dest) {
+            if op != TransferOp::Copy {
                 continue; // 同一フォルダへの移動は no-op
             }
             // 同一フォルダへのコピー = 即複製 (衝突ダイアログなし)
             let unique = unique_name(&name, &taken);
-            taken.insert(unique.clone());
+            taken.insert(&unique);
             items.push(TransferItem {
                 from: src.clone(),
                 to_name: unique,
             });
             continue;
         }
-        if existing_names.contains(&name) {
+        if !taken.insert(&name) {
             conflicts.push(items.len());
         }
         items.push(TransferItem {
@@ -82,15 +152,12 @@ pub fn plan_transfer(
         dest: dest.to_path_buf(),
         items,
         conflicts,
+        existing,
     }
 }
 
 /// 衝突の一括解決。確定した (from, to) の組を返す。Cancel は空。
-pub fn resolve_conflicts(
-    plan: &TransferPlan,
-    choice: ConflictChoice,
-    existing_names: &BTreeSet<String>,
-) -> Vec<(PathBuf, PathBuf)> {
+pub fn resolve_conflicts(plan: &TransferPlan, choice: ConflictChoice) -> Vec<(PathBuf, PathBuf)> {
     match choice {
         ConflictChoice::Cancel => vec![],
         ConflictChoice::Overwrite => plan
@@ -100,19 +167,27 @@ pub fn resolve_conflicts(
             .map(|it| (it.from.clone(), plan.dest.join(&it.to_name)))
             .collect(),
         ConflictChoice::RenameBoth => {
-            // 既存名 + 本バッチで確定した名前の両方と衝突しない連番を振る
-            let mut taken: BTreeSet<String> = existing_names.clone();
             let conflicted: BTreeSet<usize> = plan.conflicts.iter().copied().collect();
+            // 既存名 + そのままの名前で持ち込む項目の両方を避けて連番を振る
+            let mut taken = plan.existing.clone();
+            taken.extend(
+                plan.items
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| !conflicted.contains(i))
+                    .map(|(_, it)| &it.to_name),
+            );
             plan.items
                 .iter()
                 .enumerate()
                 .map(|(i, it)| {
                     let name = if conflicted.contains(&i) {
-                        unique_name(&it.to_name, &taken)
+                        let unique = unique_name(&it.to_name, &taken);
+                        taken.insert(&unique);
+                        unique
                     } else {
                         it.to_name.clone()
                     };
-                    taken.insert(name.clone());
                     (it.from.clone(), plan.dest.join(name))
                 })
                 .collect()
@@ -154,7 +229,7 @@ fn top_level_name(rel_path: &str) -> &str {
 pub fn plan_virtual_paste(
     entries: Vec<VirtualEntry>,
     dest: &Path,
-    existing_names: &BTreeSet<String>,
+    existing_names: &NameSet,
 ) -> VirtualPlan {
     let mut conflicts: Vec<String> = Vec::new();
     for e in &entries {
@@ -175,18 +250,18 @@ pub fn plan_virtual_paste(
 pub fn resolve_virtual_conflicts(
     plan: &VirtualPlan,
     choice: ConflictChoice,
-    existing_names: &BTreeSet<String>,
+    existing_names: &NameSet,
 ) -> Vec<VirtualEntry> {
     match choice {
         ConflictChoice::Cancel => vec![],
         ConflictChoice::Overwrite => plan.entries.clone(),
         ConflictChoice::RenameBoth => {
             // 既存名 + 今回持ち込む非衝突トップレベル名の両方を避けて連番を振る
-            let mut taken: BTreeSet<String> = existing_names.clone();
+            let mut taken = existing_names.clone();
             for e in &plan.entries {
                 let top = top_level_name(&e.rel_path);
                 if !plan.conflicts.iter().any(|c| c == top) {
-                    taken.insert(top.to_string());
+                    taken.insert(top);
                 }
             }
             // 同一トップレベル配下の全 entry が同じ新名を共有する (フォルダの中身)
@@ -194,7 +269,7 @@ pub fn resolve_virtual_conflicts(
                 std::collections::BTreeMap::new();
             for c in &plan.conflicts {
                 let unique = unique_name(c, &taken);
-                taken.insert(unique.clone());
+                taken.insert(&unique);
                 renames.insert(c.clone(), unique);
             }
             plan.entries
@@ -242,7 +317,7 @@ pub fn decide_drop_effect(keys: u32, allowed: u32, src: Option<&Path>, dest: &Pa
     let same_vol = src.is_some_and(|s| same_volume(s, dest));
     let desired = match decide_op(keys & MK_CONTROL != 0, keys & MK_SHIFT != 0, same_vol) {
         TransferOp::Copy => COPY,
-        TransferOp::Move => MOVE,
+        TransferOp::Move | TransferOp::ExternalMove => MOVE,
     };
     if desired & allowed != 0 {
         desired
@@ -287,7 +362,7 @@ fn volume_key(p: &Path) -> Option<String> {
 }
 
 /// `名前 (2).拡張子` 形式の空き連番名 (USAGE.md §2)。
-pub fn unique_name(name: &str, taken: &BTreeSet<String>) -> String {
+pub fn unique_name(name: &str, taken: &NameSet) -> String {
     if !taken.contains(name) {
         return name.to_string();
     }
@@ -317,8 +392,8 @@ pub fn split_name(name: &str) -> (&str, &str) {
 mod tests {
     use super::*;
 
-    fn taken(names: &[&str]) -> BTreeSet<String> {
-        names.iter().map(|s| s.to_string()).collect()
+    fn taken(names: &[&str]) -> NameSet {
+        names.iter().collect()
     }
 
     #[test]
@@ -345,7 +420,7 @@ mod tests {
                 PathBuf::from("C:\\dest\\c.txt"), // 同一フォルダ move → 除外
             ],
             &dest,
-            &existing,
+            existing.clone(),
         );
         assert_eq!(plan.items.len(), 2);
         assert_eq!(plan.conflicts, vec![0]);
@@ -360,7 +435,7 @@ mod tests {
             TransferOp::Copy,
             &[PathBuf::from("C:\\dest\\a.txt")],
             &dest,
-            &existing,
+            existing.clone(),
         );
         assert!(plan.conflicts.is_empty()); // ダイアログ不要
         assert_eq!(plan.items[0].to_name, "a (2).txt");
@@ -372,7 +447,7 @@ mod tests {
                 PathBuf::from("C:\\dest\\a.txt"),
             ],
             &dest,
-            &existing,
+            existing.clone(),
         );
         assert_eq!(plan2.items[1].to_name, "a (3).txt");
     }
@@ -389,12 +464,59 @@ mod tests {
                 PathBuf::from("C:\\s2\\x.txt"),
             ],
             &dest,
-            &existing,
+            existing.clone(),
         );
         assert_eq!(plan.conflicts, vec![0, 1]);
-        let resolved = resolve_conflicts(&plan, ConflictChoice::RenameBoth, &existing);
+        let resolved = resolve_conflicts(&plan, ConflictChoice::RenameBoth);
         assert_eq!(resolved[0].1, PathBuf::from("C:\\dest\\x (2).txt"));
         assert_eq!(resolved[1].1, PathBuf::from("C:\\dest\\x (3).txt"));
+    }
+
+    #[test]
+    fn same_name_twice_in_one_batch_is_a_conflict() {
+        // 検索結果などから別フォルダの同名 2 件を持ち込むと、後の 1 件が先の 1 件を
+        // 黙って上書きしていた
+        let dest = PathBuf::from("C:\\dest");
+        let plan = plan_transfer(
+            TransferOp::Copy,
+            &[
+                PathBuf::from("C:\\s1\\x.txt"),
+                PathBuf::from("C:\\s2\\X.TXT"),
+            ],
+            &dest,
+            taken(&[]),
+        );
+        assert_eq!(plan.conflicts, vec![1]);
+    }
+
+    #[test]
+    fn same_folder_is_recognized_regardless_of_case() {
+        let dest = PathBuf::from("C:\\Dest");
+        let src = [PathBuf::from("c:\\dest\\a.txt")];
+        let existing = taken(&["a.txt"]);
+        // コピー = その場で複製 / 移動 = 何もしない
+        let plan = plan_transfer(TransferOp::Copy, &src, &dest, existing.clone());
+        assert!(plan.conflicts.is_empty());
+        assert_eq!(plan.items[0].to_name, "a (2).txt");
+        let plan = plan_transfer(TransferOp::Move, &src, &dest, existing.clone());
+        assert!(plan.items.is_empty());
+    }
+
+    #[test]
+    fn rename_both_avoids_incoming_names_that_stay_as_is() {
+        // x.txt → "x (2).txt" にすると、同時に持ち込む本物の "x (2).txt" と重なる
+        let plan = plan_transfer(
+            TransferOp::Copy,
+            &[
+                PathBuf::from("C:\\s\\x.txt"),
+                PathBuf::from("C:\\s\\x (2).txt"),
+            ],
+            Path::new("C:\\dest"),
+            taken(&["x.txt"]),
+        );
+        let resolved = resolve_conflicts(&plan, ConflictChoice::RenameBoth);
+        assert_eq!(resolved[0].1, PathBuf::from("C:\\dest\\x (3).txt"));
+        assert_eq!(resolved[1].1, PathBuf::from("C:\\dest\\x (2).txt"));
     }
 
     #[test]
@@ -520,9 +642,9 @@ mod tests {
             TransferOp::Copy,
             &[PathBuf::from("C:\\src\\a.txt")],
             &dest,
-            &existing,
+            existing.clone(),
         );
-        let ow = resolve_conflicts(&plan, ConflictChoice::Overwrite, &existing);
+        let ow = resolve_conflicts(&plan, ConflictChoice::Overwrite);
         assert_eq!(
             ow,
             vec![(
@@ -530,6 +652,6 @@ mod tests {
                 PathBuf::from("C:\\dest\\a.txt")
             )]
         );
-        assert!(resolve_conflicts(&plan, ConflictChoice::Cancel, &existing).is_empty());
+        assert!(resolve_conflicts(&plan, ConflictChoice::Cancel).is_empty());
     }
 }

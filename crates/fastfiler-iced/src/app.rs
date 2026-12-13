@@ -4,7 +4,7 @@
 //! (計画書 §5.1 の薄い皮)。状態遷移のロジックは fastfiler-core に置く。
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::settings_view::{self, SettingsMsg};
@@ -42,6 +42,36 @@ fn path_input_id() -> iced::advanced::widget::Id {
 }
 fn search_input_id() -> iced::advanced::widget::Id {
     iced::advanced::widget::Id::new("search-input")
+}
+
+/// ジョブが成功したら行うこと。
+#[derive(Debug)]
+enum AfterJob {
+    /// 移動を Ctrl+Z で戻せるように記録する (ADR 0008)。
+    RecordUndo(Vec<fastfiler_domain::undo::MoveItem>),
+    /// 外部からの移動の仕上げに、写し終えた元を消す。
+    DeleteSources(Vec<PathBuf>),
+}
+
+impl AfterJob {
+    fn of(op: fastfiler_core::transfer::TransferOp, items: &[(PathBuf, PathBuf)]) -> Option<Self> {
+        use fastfiler_core::transfer::TransferOp;
+        match op {
+            TransferOp::Copy => None,
+            TransferOp::Move => Some(AfterJob::RecordUndo(
+                items
+                    .iter()
+                    .map(|(from, to)| fastfiler_domain::undo::MoveItem {
+                        from: from.clone(),
+                        to: to.clone(),
+                    })
+                    .collect(),
+            )),
+            TransferOp::ExternalMove => Some(AfterJob::DeleteSources(
+                items.iter().map(|(from, _)| from.clone()).collect(),
+            )),
+        }
+    }
 }
 
 pub struct App {
@@ -82,15 +112,12 @@ pub struct App {
     search_owner: HashMap<u64, PaneId>,
     /// 最新の検索 job id (CancelSearch のガード — 古い ID で新検索を殺さない)。
     current_search_id: Option<u64>,
-    /// 外部 MOVE (エクスプローラ発) の後始末: Copy ジョブ完了後にゴミ箱へ送る
-    /// ソースパス (job_id → srcs)。
-    external_move_cleanup: HashMap<u64, Vec<PathBuf>>,
+    /// 実行中ジョブが成功したら行うこと (job_id → 内容)。
+    after_job: HashMap<u64, AfterJob>,
     /// Everything ポート (Phase 6 で設定化。既定 80)。
     everything_port: u16,
     /// Undo 履歴 (全ペイン共通・直近 20 件 — domain の実装を再利用。ADR 0006/0008)。
     undo: UndoManager,
-    /// 実行中 move ジョブの Undo 候補 (JobDone 全件成功で確定 — ADR 0008)。
-    pending_move_undo: HashMap<u64, Vec<fastfiler_domain::undo::MoveItem>>,
     /// ウィンドウの論理サイズ (分割リサイズの px→比率換算とセッション保存用)。
     window_size: Size,
     /// ウィンドウ位置 (セッション保存用)。
@@ -269,10 +296,9 @@ pub fn boot_with(opts: BootOptions) -> (App, Task<Msg>) {
         search: std::sync::Arc::new(fastfiler_domain::search::SearchState::default()),
         search_owner: HashMap::new(),
         current_search_id: None,
-        external_move_cleanup: HashMap::new(),
+        after_job: HashMap::new(),
         everything_port: cfg.everything_port,
         undo: UndoManager::new(),
-        pending_move_undo: HashMap::new(),
         window_size: Size::new(960.0, 640.0),
         window_pos: None,
         saved_bounds,
@@ -477,31 +503,13 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
                     ole_diag(&format!(
                         "job done id={job_id} ok={ok} canceled={canceled} err={error:?} {done_files}/{total_files}"
                     ));
-                    // 外部 MOVE の後始末: コピー完了後にソースをゴミ箱へ (移動の完成)。
-                    // 受信側が rename すると、ドラッグ直後のエクスプローラが掴んでいる
-                    // ソースと共有違反になるため、Copy + 削除に分解している
-                    if let Some(srcs) = app.external_move_cleanup.remove(job_id) {
-                        if *ok && !*canceled && done_files == total_files {
-                            let fx = vec![fastfiler_core::Effect::DeleteToTrash { paths: srcs }];
-                            let t = app.run_effects(fx);
-                            let route = match app.job_owner.remove(job_id) {
-                                Some(id) => app.apply(AppMsg::Pane(id, PaneMsg::Domain(ev))),
-                                None => Task::none(),
-                            };
-                            return Task::batch([t, route]);
-                        }
-                    }
-                    // 移動ジョブの Undo 確定: 全件成功時のみ記録 (ADR 0008)
-                    if let Some(items) = app.pending_move_undo.remove(job_id) {
-                        if *ok && !*canceled && done_files == total_files {
-                            app.undo
-                                .push(fastfiler_domain::undo::UndoOp::Move { items });
-                        }
-                    }
-                    match app.job_owner.remove(job_id) {
+                    let fx = app.finish_job(*job_id, *ok && !*canceled);
+                    let follow_up = app.run_effects(fx);
+                    let route = match app.job_owner.remove(job_id) {
                         Some(id) => app.apply(AppMsg::Pane(id, PaneMsg::Domain(ev))),
                         None => Task::none(),
-                    }
+                    };
+                    Task::batch([follow_up, route])
                 }
                 domain_event::DomainEvent::SearchHit { job_id, .. } => {
                     match app.search_owner.get(job_id).copied() {
@@ -522,7 +530,12 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             app.modifiers = m;
             Task::none()
         }
-        Msg::Key(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+        Msg::Key(keyboard::Event::KeyPressed {
+            key,
+            modifiers,
+            text,
+            ..
+        }) => {
             app.modifiers = modifiers;
             // テキスト編集 UI (設定画面 / オーバーレイ) がアクティブな間は
             // グローバルホットキーを止める。iced の text_input は F キーや
@@ -565,7 +578,8 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             {
                 return iced::clipboard::read().map(Msg::SearchPaste);
             }
-            match key_to_msg(&key, modifiers) {
+            match key_to_msg(&key, modifiers).or_else(|| type_ahead_msg(text.as_deref(), modifiers))
+            {
                 Some(m) => update(app, m),
                 None => Task::none(),
             }
@@ -1236,6 +1250,27 @@ impl App {
         }
     }
 
+    /// ジョブが終わった。成功していれば後始末をする (失敗や中止なら、写せていない
+    /// ものがあるかもしれないので、元には触らない)。
+    fn finish_job(&mut self, job_id: u64, succeeded: bool) -> Vec<fastfiler_core::Effect> {
+        match self.after_job.remove(&job_id) {
+            Some(AfterJob::RecordUndo(items)) if succeeded => {
+                self.undo
+                    .push(fastfiler_domain::undo::UndoOp::Move { items });
+                vec![]
+            }
+            Some(AfterJob::DeleteSources(paths)) if succeeded => {
+                let pane = self.job_owner.get(&job_id).copied();
+                vec![fastfiler_core::Effect::DeleteToTrash {
+                    pane: pane.unwrap_or_else(|| self.model.focused_pane()),
+                    paths,
+                    moved: true,
+                }]
+            }
+            _ => vec![],
+        }
+    }
+
     fn run_effects(&mut self, effects: Vec<fastfiler_core::Effect>) -> Task<Msg> {
         use fastfiler_core::Effect;
         if effects.is_empty() {
@@ -1255,6 +1290,7 @@ impl App {
                         .entry(pane)
                         .or_default()
                         .watch(std::path::Path::new(&path));
+                    tasks.push(effects::disk_free_task(pane, path.clone()));
                     tasks.push(effects::load_dir_task(
                         pane,
                         generation,
@@ -1283,23 +1319,6 @@ impl App {
                 }
                 // ジョブ起動: id 採番 → Undo 候補 + 所属ペイン登録 → スレッド起動の順
                 // (起動後の登録だと速いジョブの JobDone に追い越されるレース)
-                Effect::SpawnExternalMove { pane, items } => {
-                    let job_id = self.jobs.next_id();
-                    ole_diag(&format!(
-                        "spawn external-move(copy) job={job_id} items={} first={:?}",
-                        items.len(),
-                        items.first()
-                    ));
-                    self.job_owner.insert(job_id, pane);
-                    self.external_move_cleanup
-                        .insert(job_id, items.iter().map(|(from, _)| from.clone()).collect());
-                    effects::spawn_job(
-                        &self.jobs,
-                        job_id,
-                        fastfiler_core::transfer::TransferOp::Copy,
-                        items,
-                    );
-                }
                 Effect::SpawnJob { pane, op, items } => {
                     let job_id = self.jobs.next_id();
                     ole_diag(&format!(
@@ -1308,17 +1327,18 @@ impl App {
                         items.first()
                     ));
                     self.job_owner.insert(job_id, pane);
-                    if op == fastfiler_core::transfer::TransferOp::Move {
-                        let undo_items = items
-                            .iter()
-                            .map(|(from, to)| fastfiler_domain::undo::MoveItem {
-                                from: from.clone(),
-                                to: to.clone(),
-                            })
-                            .collect();
-                        self.pending_move_undo.insert(job_id, undo_items);
+                    if let Some(after) = AfterJob::of(op, &items) {
+                        self.after_job.insert(job_id, after);
                     }
                     effects::spawn_job(&self.jobs, job_id, op, items);
+                }
+                Effect::DeleteToTrash { pane, paths, moved } => {
+                    tasks.push(effects::delete_task(pane, paths, moved, self.hwnd));
+                }
+                Effect::DeleteForever { pane, paths } => {
+                    let job_id = self.jobs.next_id();
+                    self.job_owner.insert(job_id, pane);
+                    effects::spawn_delete(&self.jobs, job_id, paths);
                 }
                 Effect::PasteVirtual {
                     pane,
@@ -1515,6 +1535,19 @@ fn key_to_msg(key: &Key, m: keyboard::Modifiers) -> Option<Msg> {
         Key::Named(Named::Escape) => pane(PaneMsg::ClearSelection),
         _ => None,
     }
+}
+
+/// 割り当ての無い文字キー → 一覧の文字キージャンプ。
+fn type_ahead_msg(text: Option<&str>, m: keyboard::Modifiers) -> Option<Msg> {
+    static START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+    let text = text.filter(|t| !t.is_empty() && !t.contains(char::is_control))?;
+    if m.control() || m.alt() || m.logo() {
+        return None;
+    }
+    Some(Msg::Core(AppMsg::Focused(PaneMsg::TypeAhead {
+        text: text.to_owned(),
+        at_ms: START.elapsed().as_millis() as u64,
+    })))
 }
 
 /// Domain イベント受信カウンタ (診断: チャネル/Subscription の生死判定)。
@@ -1917,6 +1950,7 @@ pub fn view(app: &App) -> Element<'_, Msg> {
             let first = plan.conflicts.first().cloned().unwrap_or_default();
             stack![root, conflict_card(plan.conflicts.len(), first)].into()
         }
+        Some(Overlay::DeleteForever { paths }) => stack![root, delete_forever_card(paths)].into(),
         _ => root,
     }
 }
@@ -1951,6 +1985,41 @@ fn conflict_card<'a>(n: usize, first: String) -> Element<'a, Msg> {
         .spacing(10)
         .into(),
         420.0,
+    )
+}
+
+/// ごみ箱に入らない項目を削除する前の確認。ボタンを押したときだけ消す
+/// (`Delete` に続けてうっかり `Enter` を押しても消えない)。
+fn delete_forever_card(paths: &[PathBuf]) -> Element<'_, Msg> {
+    let first = paths.first().map(PathBuf::as_path).unwrap_or(Path::new(""));
+    let name = first.file_name().unwrap_or(first.as_os_str());
+    let name = name.to_string_lossy();
+    let what = match paths.len() {
+        1 => format!("「{name}」"),
+        n => format!("「{name}」など {n} 項目"),
+    };
+    let folder = first.parent().unwrap_or(first).display();
+    let choice = |label, m: PaneMsg| {
+        button(text(label).size(13))
+            .padding([3, 12])
+            .on_press(Msg::Core(AppMsg::Focused(m)))
+    };
+    dialog_card(
+        "完全に削除しますか?".to_string(),
+        column![
+            text(what).size(13),
+            text(format!("場所: {folder}")).size(12),
+            text("ごみ箱が使えない場所 (ネットワークや USB メモリなど) にあるため、削除すると元に戻せません。")
+                .size(13),
+            row![
+                choice("完全に削除", PaneMsg::ConfirmDeleteForever),
+                choice("やめる", PaneMsg::ClearSelection),
+            ]
+            .spacing(8),
+        ]
+        .spacing(10)
+        .into(),
+        460.0,
     )
 }
 
@@ -2199,22 +2268,8 @@ fn pane_view(app: &App, id: PaneId, multi: bool) -> Element<'_, Msg> {
 
     // フッタ: ジョブ進捗 > 一時メッセージ > 件数/選択数
     let footer: Element<'_, Msg> = if let Some(job) = &p.job {
-        let label = match job.kind.as_str() {
-            "move" => "移動中",
-            "delete" => "削除中",
-            _ => "コピー中",
-        };
-        let current = std::path::Path::new(&job.current)
-            .file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| job.current.clone());
         row![
-            text(format!(
-                "{label}: {}/{} — {current}",
-                job.done_files, job.total_files
-            ))
-            .size(12)
-            .width(Length::Fill),
+            text(job.summary()).size(12).width(Length::Fill),
             button(text("キャンセル").size(11))
                 .padding([1, 8])
                 .on_press(Msg::Core(AppMsg::Pane(id, PaneMsg::CancelJobRequest))),
@@ -2222,18 +2277,38 @@ fn pane_view(app: &App, id: PaneId, multi: bool) -> Element<'_, Msg> {
         .spacing(8)
         .into()
     } else {
+        let mut one_line = false;
         let status = if p.loading {
             "読み込み中…".to_string()
         } else if let Some(e) = &p.load_error {
             format!("エラー: {e}")
         } else if let Some(m) = &p.status_msg {
             m.clone()
-        } else if p.selected.is_empty() {
-            format!("{} 項目", p.entries.len())
         } else {
-            format!("{} 項目 / {} 個を選択", p.entries.len(), p.selected.len())
+            one_line = true;
+            p.footer_summary()
         };
-        row![text(status).size(12)].width(Length::Fill).into()
+        // 件数表示は折り返さず切り詰める (狭いペインで選択のたびに一覧の高さが
+        // 変わるのを防ぐ)。エラー等のメッセージは全文読めるよう従来どおり折り返す
+        let wrapping = if one_line {
+            text::Wrapping::None
+        } else {
+            text::Wrapping::default()
+        };
+        let free = p.disk_free().map(|bytes| {
+            text(format!(
+                "空き {}",
+                fastfiler_core::format::human_size(bytes)
+            ))
+            .size(12)
+            .wrapping(text::Wrapping::None)
+        });
+        row![container(text(status).size(12).wrapping(wrapping))
+            .width(Length::Fill)
+            .clip(true)]
+        .push(free)
+        .spacing(8)
+        .into()
     };
 
     let mut body = column![container(header).padding([2, 4])];
@@ -2284,3 +2359,65 @@ fn dialog_card(title: String, body: Element<'_, Msg>, max_width: f32) -> Element
 // FileList の HEADER_H / TabBar の CELL_H は将来のレイアウト計算用に re-export
 #[allow(unused)]
 const _: (f32, f32) = (HEADER_H, CELL_H);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fastfiler_core::transfer::TransferOp;
+    use fastfiler_core::Effect;
+
+    /// 転送ジョブを 1 件起動し、(App, job_id, 元のパス) を返す。元は存在しないので、
+    /// ジョブは何も書かずに終わる (一時フォルダを消した後に書かれることがない)。
+    fn app_running(op: TransferOp, dir: &Path) -> (App, u64, PathBuf) {
+        let (mut app, _) = boot_with(BootOptions {
+            start: dir.to_path_buf(),
+            persist_session: false,
+        });
+        let from = dir.join("a.txt");
+        let pane = app.model.focused_pane();
+        let items = vec![(from.clone(), dir.join("out").join("a.txt"))];
+        let _ = app.run_effects(vec![Effect::SpawnJob { pane, op, items }]);
+        let job_id = *app.job_owner.keys().next().unwrap();
+        (app, job_id, from)
+    }
+
+    #[test]
+    fn sources_of_an_external_move_are_deleted_only_after_success() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, job_id, _) = app_running(TransferOp::ExternalMove, tmp.path());
+        assert_eq!(app.finish_job(job_id, false), [], "失敗したのに元を消した");
+        assert_eq!(
+            app.finish_job(job_id, true),
+            [],
+            "終わったジョブに 2 度反応した"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut app, job_id, from) = app_running(TransferOp::ExternalMove, tmp.path());
+        let pane = app.model.focused_pane();
+        assert_eq!(
+            app.finish_job(job_id, true),
+            [Effect::DeleteToTrash {
+                pane,
+                paths: vec![from],
+                moved: true,
+            }]
+        );
+    }
+
+    #[test]
+    fn only_a_successful_move_can_be_undone() {
+        for (op, ok, undoable) in [
+            (TransferOp::Move, true, true),
+            (TransferOp::Move, false, false),
+            (TransferOp::Copy, true, false),
+            (TransferOp::ExternalMove, true, false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (mut app, job_id, _) = app_running(op, tmp.path());
+            let fx = app.finish_job(job_id, ok);
+            assert_eq!(fx.is_empty(), op != TransferOp::ExternalMove, "{op:?}");
+            assert_eq!(app.undo.pop().is_some(), undoable, "{op:?} ok={ok}");
+        }
+    }
+}

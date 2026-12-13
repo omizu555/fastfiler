@@ -7,14 +7,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use fastfiler_core::transfer::TransferOp;
-use fastfiler_core::update_app::AppMsg;
-use fastfiler_core::{Effect, Entry, PaneMsg};
+use fastfiler_core::update_app::{AppMsg, DragMsg};
+use fastfiler_core::{Effect, Entry, PaneId, PaneMsg};
 use fastfiler_domain::events::EventSink;
 use fastfiler_domain::file_jobs::{JobItem, JobRegistry};
 use fastfiler_domain::search::{SearchOptions, SearchState};
 use fastfiler_domain::undo::{TrashedItem, UndoOp};
 use fastfiler_domain::watcher::WatcherCore;
-use fastfiler_domain::{file_ops, fs as dfs, icons, shell, templates};
+use fastfiler_domain::{file_ops, fs as dfs, icons, shell, templates, trash};
 use iced::Task;
 
 use crate::app::Msg;
@@ -193,8 +193,16 @@ pub fn run(effect: Effect, jobs: &Jobs) -> Task<Msg> {
         | Effect::StartSearch { .. }
         | Effect::CancelSearch { .. }
         | Effect::DropTransfer { .. } // update_app 内で展開済み (ここには来ない)
-        | Effect::SpawnExternalMove { .. } // app.rs run_effects 側で処理
+        | Effect::DeleteToTrash { .. } // app.rs run_effects 側で処理 (hwnd が要る)
+        | Effect::DeleteForever { .. } // 同上 (job 登録が要る)
         | Effect::ScheduleSessionSave => Task::none(),
+        Effect::ListDropDest { pane, req } => Task::future(async move {
+            let dest = req.dest.clone();
+            let names = tokio::task::spawn_blocking(move || list_names(&dest))
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            Msg::Core(AppMsg::Drag(DragMsg::DestListed { pane, req, names }))
+        }),
         Effect::LoadDrives => Task::future(async {
             let drives = tokio::task::spawn_blocking(dfs::list_drives).await;
             let list = match drives {
@@ -370,43 +378,105 @@ pub fn run(effect: Effect, jobs: &Jobs) -> Task<Msg> {
                 message: None,
             })
         }),
-        Effect::DeleteToTrash { paths } => blocking_op(move || {
-            // Undo 用のメタデータをごみ箱送り前に採取 (restore_from_trash の照合キー)
-            let items: Vec<TrashedItem> = paths
-                .iter()
-                .filter_map(|p| {
-                    let meta = std::fs::symlink_metadata(p).ok()?;
-                    Some(TrashedItem {
-                        original_path: p.clone(),
-                        file_name: p.file_name()?.to_os_string(),
-                        size: meta.len(),
-                        modified: meta.modified().ok()?,
-                        is_dir: meta.is_dir(),
-                        deleted_at: std::time::SystemTime::now(),
-                    })
-                })
-                .collect();
-            let n = paths.len();
-            let unrecoverable = n - items.len(); // メタデータ採取に失敗 = Undo 対象外
-            file_ops::delete_to_trash(
-                paths
-                    .iter()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .collect(),
-            )?;
-            let message = if unrecoverable == 0 {
-                format!("{n} 項目をごみ箱へ移動しました")
-            } else {
-                format!("{n} 項目をごみ箱へ移動しました ({unrecoverable} 件は Ctrl+Z で戻せません)")
-            };
-            Ok(OpOutcome::Done {
-                record: (!items.is_empty()).then_some(UndoOp::Trash { items }),
-                message: Some(message),
-            })
-        }),
         // PerformUndo は App が UndoManager を所有するため app.rs 側で処理する
         Effect::PerformUndo => Task::done(Msg::PerformUndo),
     }
+}
+
+/// 項目をごみ箱へ送る。ごみ箱に入らない場所の項目は消さずに `AppMsg::NoTrash` で
+/// 返す。`owner` は OS が確認画面を出すときの親ウィンドウ。
+pub fn delete_task(
+    pane: PaneId,
+    paths: Vec<PathBuf>,
+    moved: bool,
+    owner: Option<isize>,
+) -> Task<Msg> {
+    let split =
+        async move { tokio::task::spawn_blocking(move || trash::split_by_trash(paths)).await };
+    Task::future(split).then(move |r| {
+        let (trash, forever) = match r {
+            Ok(parts) => parts,
+            Err(e) => return Task::done(Msg::OpDone(OpOutcome::Failed(e.to_string()))),
+        };
+        let mut tasks = Vec::new();
+        if !trash.is_empty() {
+            // 移動の後始末なら、写し終えているので OS にも尋ねさせない
+            let ask = (!moved).then_some(owner.unwrap_or(0));
+            tasks.push(blocking_op(move || send_to_trash(trash, ask)));
+        }
+        if !forever.is_empty() {
+            let paths = forever;
+            tasks.push(Task::done(Msg::Core(AppMsg::NoTrash {
+                pane,
+                paths,
+                moved,
+            })));
+        }
+        Task::batch(tasks)
+    })
+}
+
+fn send_to_trash(
+    paths: Vec<PathBuf>,
+    ask: Option<isize>,
+) -> Result<OpOutcome, fastfiler_domain::error::AppError> {
+    // Undo 用のメタデータをごみ箱送り前に採取 (restore_from_trash の照合キー)
+    let mut items: Vec<TrashedItem> = paths
+        .iter()
+        .filter_map(|p| {
+            let meta = std::fs::symlink_metadata(p).ok()?;
+            Some(TrashedItem {
+                original_path: p.clone(),
+                file_name: p.file_name()?.to_os_string(),
+                size: meta.len(),
+                modified: meta.modified().ok()?,
+                is_dir: meta.is_dir(),
+                deleted_at: std::time::SystemTime::now(),
+            })
+        })
+        .collect();
+    let names = paths.iter().map(|p| p.to_string_lossy().to_string());
+    let result = trash::delete_to_trash(names.collect(), ask)?;
+    let mut gone = paths.len();
+    if result.canceled {
+        items.retain(|it| std::fs::symlink_metadata(&it.original_path).is_err());
+        gone = items.len();
+    }
+    let kept = result.kept.min(gone);
+    let recorded = kept > 0 && !items.is_empty();
+    Ok(OpOutcome::Done {
+        message: Some(trash_message(gone, kept, items.len(), result.canceled)),
+        record: recorded.then_some(UndoOp::Trash { items }),
+    })
+}
+
+/// 削除の結果の文言。`gone` = 消えた件数、`kept` = そのうちごみ箱に入った件数、
+/// `undoable` = Ctrl+Z 用の情報を取れた件数。
+fn trash_message(gone: usize, kept: usize, undoable: usize, canceled: bool) -> String {
+    let lost = gone - kept;
+    let done = if lost > 0 {
+        format!("{gone} 項目を削除しました (うち {lost} 項目はごみ箱に入らず、元に戻せません)")
+    } else if undoable < gone {
+        let n = gone - undoable;
+        format!("{gone} 項目をごみ箱へ移動しました ({n} 件は Ctrl+Z で戻せません)")
+    } else {
+        format!("{gone} 項目をごみ箱へ移動しました")
+    };
+    match (canceled, gone) {
+        (false, _) => done,
+        (true, 0) => "削除をやめました".into(),
+        (true, _) => format!("残りの削除をやめました。{done}"),
+    }
+}
+
+/// フォルダ直下の名前だけの一覧 (ドロップ先の同名確認用)。1 件でも読めなければ Err。
+fn list_names(dir: &Path) -> Result<Vec<String>, String> {
+    std::fs::read_dir(dir)
+        .and_then(|rd| {
+            rd.map(|ent| Ok(ent?.file_name().to_string_lossy().into_owned()))
+                .collect()
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// ブロッキングなファイル操作を背景スレッドで実行し、結果を OpDone で返す。
@@ -522,32 +592,28 @@ pub fn start_search(
 /// id は呼び出し側が採番済み — Undo 候補の登録をこの呼び出し**前**に行うこと
 /// (スレッドは即走るため、後から登録すると JobDone に追い越されるレースになる)。
 pub fn spawn_job(jobs: &Jobs, job_id: u64, op: TransferOp, items: Vec<(PathBuf, PathBuf)>) {
-    let registry = Arc::clone(&jobs.registry);
-    let job_items: Vec<JobItem> = items
+    let items: Vec<JobItem> = items
         .iter()
         .map(|(from, to)| JobItem {
             from: from.to_string_lossy().to_string(),
             to: to.to_string_lossy().to_string(),
         })
         .collect();
-    std::thread::spawn(move || {
-        let sink = ChannelSink::new();
-        let r = match op {
-            TransferOp::Copy => registry.run_copy(&sink, job_id, job_items),
-            TransferOp::Move => registry.run_move(&sink, job_id, job_items),
-        };
-        if let Err(e) = r {
-            // run_job 内で done は emit 済みのはずだが、起動前失敗の保険
-            sink.emit_json(
-                "fs:job:done",
-                serde_json::json!({
-                    "job_id": job_id, "kind": "job", "ok": false,
-                    "canceled": false, "error": e.to_string(),
-                    "total_files": 0, "done_files": 0,
-                    "total_bytes": 0, "done_bytes": 0,
-                }),
-            );
-        }
+    run_in_thread(jobs, job_id, move |registry, sink| match op {
+        TransferOp::Copy => registry.run_copy(sink, job_id, items),
+        TransferOp::Move => registry.run_move(sink, job_id, items),
+        TransferOp::ExternalMove => registry.run_external_move(sink, job_id, items),
+    });
+}
+
+/// 完全に削除するジョブを専用スレッドで起動する (規約は spawn_job と同じ)。
+pub fn spawn_delete(jobs: &Jobs, job_id: u64, paths: Vec<PathBuf>) {
+    let paths = paths
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    run_in_thread(jobs, job_id, move |registry, sink| {
+        registry.run_delete(sink, job_id, paths)
     });
 }
 
@@ -559,7 +625,6 @@ pub fn spawn_virtual_paste(
     dest: PathBuf,
     entries: Vec<fastfiler_core::transfer::VirtualEntry>,
 ) {
-    let registry = Arc::clone(&jobs.registry);
     let items: Vec<fastfiler_domain::file_jobs::VirtualPasteItem> = entries
         .into_iter()
         .map(|e| fastfiler_domain::file_jobs::VirtualPasteItem {
@@ -569,9 +634,22 @@ pub fn spawn_virtual_paste(
             size: e.size,
         })
         .collect();
+    run_in_thread(jobs, job_id, move |registry, sink| {
+        registry.run_virtual_paste(sink, job_id, dest, items)
+    });
+}
+
+fn run_in_thread(
+    jobs: &Jobs,
+    job_id: u64,
+    job: impl FnOnce(&JobRegistry, &ChannelSink) -> fastfiler_domain::error::AppResult<()>
+        + Send
+        + 'static,
+) {
+    let registry = Arc::clone(&jobs.registry);
     std::thread::spawn(move || {
         let sink = ChannelSink::new();
-        if let Err(e) = registry.run_virtual_paste(&sink, job_id, dest, items) {
+        if let Err(e) = job(&registry, &sink) {
             // run_job 内で done は emit 済みのはずだが、起動前失敗の保険
             sink.emit_json(
                 "fs:job:done",
@@ -615,7 +693,7 @@ pub fn perform_undo(op: UndoOp) -> Task<Msg> {
             UndoOp::Trash { items } => {
                 let mut remaining = Vec::new();
                 for it in items {
-                    if file_ops::restore_from_trash(&it).is_err() {
+                    if trash::restore_from_trash(&it).is_err() {
                         remaining.push(it);
                     }
                 }
@@ -647,6 +725,19 @@ pub fn load_dir_task(
     synth: Option<usize>,
 ) -> Task<Msg> {
     Task::future(load_dir(pane, generation, path, known_icons, synth))
+}
+
+/// 空き容量の取得。一覧とは別タスクにして、応答の遅いドライブでも一覧を待たせない。
+/// 取れなければ何も返さない (フッタに出ないだけ)。
+pub fn disk_free_task(pane: fastfiler_core::PaneId, path: PathBuf) -> Task<Msg> {
+    Task::future(async move {
+        let query = path.to_string_lossy().into_owned();
+        let job = tokio::task::spawn_blocking(move || dfs::disk_free(query));
+        let bytes = job.await.ok()?.ok()?.available;
+        let msg = PaneMsg::DiskFree { path, bytes };
+        Some(Msg::Core(AppMsg::Pane(pane, msg)))
+    })
+    .and_then(Task::done)
 }
 
 async fn load_dir(
@@ -687,9 +778,14 @@ async fn load_dir(
 
 fn list_real(path: &Path) -> Result<Vec<Entry>, String> {
     let raw = dfs::list_dir(path.to_string_lossy().to_string()).map_err(|e| e.to_string())?;
+    let ranks = fastfiler_domain::name_order::ranks(raw.iter().map(|f| f.name.as_str()));
     Ok(raw
         .into_iter()
-        .map(|f| Entry::new(f.name, f.kind == "dir", f.size, f.modified, f.ext, f.hidden))
+        .zip(ranks)
+        .map(|(f, rank)| Entry {
+            name_rank: rank,
+            ..Entry::new(f.name, f.kind == "dir", f.size, f.modified, f.ext, f.hidden)
+        })
         .collect())
 }
 
@@ -734,6 +830,19 @@ fn fetch_icons(entries: &[Entry], known: &HashSet<String>) -> IconBytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trash_message_never_calls_a_permanent_deletion_trashed() {
+        let m = |gone, kept, canceled| trash_message(gone, kept, gone, canceled);
+        assert_eq!(m(2, 2, false), "2 項目をごみ箱へ移動しました");
+        for lost in [m(1, 0, false), m(3, 2, false), m(3, 2, true)] {
+            assert!(lost.contains("元に戻せません"), "{lost}");
+            assert!(!lost.contains("ごみ箱へ移動しました"), "{lost}");
+        }
+        assert_eq!(m(0, 0, true), "削除をやめました");
+        assert!(m(1, 1, true).starts_with("残りの削除をやめました"));
+        assert!(trash_message(2, 2, 1, false).contains("1 件は Ctrl+Z で戻せません"));
+    }
 
     #[test]
     fn create_dirs_outcome_collects_partial_failures() {
@@ -783,5 +892,35 @@ mod tests {
             other => panic!("PartialFailure にならない: {other:?}"),
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn listing_sorts_numbers_by_value() {
+        let dir = std::env::temp_dir().join(format!("ff_order_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in ["file10.txt", "file2.txt", "File1.txt", "file1 (2).txt"] {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        let mut entries = list_real(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        fastfiler_core::model::sort_entries(&mut entries, Default::default());
+        let names: Vec<_> = entries.iter().map(|e| &*e.name).collect();
+        assert_eq!(
+            names,
+            ["file1 (2).txt", "File1.txt", "file2.txt", "file10.txt"]
+        );
+    }
+
+    #[test]
+    fn drop_dest_names_are_listed_or_the_failure_is_reported() {
+        let dir = std::env::temp_dir().join(format!("ff_dest_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"").unwrap();
+        let listed = list_names(&dir);
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut names = listed.unwrap();
+        names.sort();
+        assert_eq!(names, ["a.txt", "sub"]);
+        assert!(list_names(&dir).is_err());
     }
 }

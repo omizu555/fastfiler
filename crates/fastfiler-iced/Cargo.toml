@@ -34,3 +34,4 @@ embed-resource = "2"
 
 [dev-dependencies]
 iced_test = "0.14.0"
+tempfile = "3"

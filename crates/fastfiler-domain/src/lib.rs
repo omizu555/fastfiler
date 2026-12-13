@@ -3,6 +3,8 @@
 //! 公開モジュール:
 //!  - `error` / `events`: 共通エラー型と event sink 抽象
 //!  - `fs` / `file_ops` / `file_jobs` / `watcher`: ファイルシステム操作
+//!  - `trash`: ごみ箱への削除と復元
+//!  - `name_order`: 名前の並び順 (エクスプローラーと同じ自然順)
 //!  - `search` / `everything`: 検索 (内蔵 + Everything HTTP)
 //!  - `shell` / `shell_assoc` / `win_clipboard` / `virtual_files` / `icons`: Windows シェル統合
 //!  - `templates` / `user_commands`: 新規ファイルテンプレートとユーザーコマンド
@@ -15,6 +17,7 @@
 //!  - サムネイル / プレビュー: ADR 0005
 
 pub mod ascii_tree;
+mod copy_tree;
 pub mod error;
 pub mod events;
 pub mod everything;
@@ -24,15 +27,18 @@ pub mod fs;
 #[cfg(windows)]
 pub mod hdrop;
 pub mod icons;
+pub mod name_order;
 pub mod ole_dnd;
 pub mod path_util;
 pub mod search;
 pub mod shell;
 pub mod shell_assoc;
 pub mod templates;
+pub mod trash;
 pub mod undo;
 pub mod user_commands;
 pub mod virtual_files;
+mod volume;
 pub mod watcher;
 pub mod win_clipboard;
 #[cfg(windows)]

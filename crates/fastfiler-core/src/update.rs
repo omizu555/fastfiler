@@ -4,8 +4,8 @@ use crate::domain_event::DomainEvent;
 use crate::effect::Effect;
 use crate::menu::{self, MenuAction, MenuItem};
 use crate::model::{
-    sort_entries, Column, Entry, JobStatus, ModalKind, Overlay, PaneId, PaneState, SearchUi,
-    COL_W_MAX, COL_W_MIN,
+    same_drive, sort_entries, Column, Entry, JobStatus, ModalKind, Overlay, PaneId, PaneState,
+    SearchUi, COL_W_MAX, COL_W_MIN,
 };
 use crate::msg::PaneMsg;
 use crate::transfer::{self, ConflictChoice, TransferOp};
@@ -15,6 +15,7 @@ pub const RELOAD_DEBOUNCE_MS: u64 = 150;
 
 // ユーザー向け文言 (同文の重複を防ぐ)
 const MSG_TAB_LOCKED: &str = "タブはロックされています";
+pub(crate) const MSG_NESTS_INTO_ITSELF: &str = "フォルダを自分自身の中へは入れられません";
 const MSG_NO_OPS_IN_SEARCH: &str = "検索結果ではファイル操作できません (開いてから操作)";
 
 /// ペインへの入力を状態遷移 + 副作用列に変換する。
@@ -79,6 +80,13 @@ pub fn update_pane(p: &mut PaneState, id: PaneId, locked: bool, msg: PaneMsg) ->
                     // 復帰先が無い (初回読み込み) / その場の reload 失敗
                     None => p.load_error = Some(error),
                 }
+            }
+            vec![]
+        }
+        PaneMsg::DiskFree { path, bytes } => {
+            // 別ドライブへ移った後に届いた分は捨てる
+            if same_drive(&path, &p.cur_path) {
+                p.free_space = Some((path, bytes));
             }
             vec![]
         }
@@ -161,6 +169,10 @@ pub fn update_pane(p: &mut PaneState, id: PaneId, locked: bool, msg: PaneMsg) ->
         }
         PaneMsg::Nav(key, shift) => {
             p.key_nav(key, shift);
+            vec![]
+        }
+        PaneMsg::TypeAhead { text, at_ms } => {
+            p.type_ahead(&text, at_ms);
             vec![]
         }
         PaneMsg::SelectAll => {
@@ -263,7 +275,7 @@ pub fn update_pane(p: &mut PaneState, id: PaneId, locked: bool, msg: PaneMsg) ->
         }
         // overlay なし状態で届いたモーダル系は無視
         PaneMsg::ModalInput(_) | PaneMsg::ModalCommit | PaneMsg::ModalCancel => vec![],
-        PaneMsg::Conflict(_) => vec![],
+        PaneMsg::Conflict(_) | PaneMsg::ConfirmDeleteForever => vec![],
         PaneMsg::RequestCopy | PaneMsg::RequestCut if p.showing_search() => {
             p.status_msg = Some(MSG_NO_OPS_IN_SEARCH.into());
             vec![]
@@ -279,23 +291,16 @@ pub fn update_pane(p: &mut PaneState, id: PaneId, locked: bool, msg: PaneMsg) ->
             };
             let sources: Vec<std::path::PathBuf> =
                 paths.into_iter().map(std::path::PathBuf::from).collect();
-            let existing = existing_names(p);
-            let plan = transfer::plan_transfer(op, &sources, &p.cur_path, &existing);
-            if plan.items.is_empty() {
+            if transfer::nests_into_itself(&sources, &p.cur_path) {
+                p.status_msg = Some(MSG_NESTS_INTO_ITSELF.into());
                 return vec![];
             }
+            let plan = transfer::plan_transfer(op, &sources, &p.cur_path, existing_names(p));
             if plan.conflicts.is_empty() {
-                let items =
-                    transfer::resolve_conflicts(&plan, ConflictChoice::Overwrite, &existing);
-                vec![Effect::SpawnJob {
-                    pane: id,
-                    op,
-                    items,
-                }]
-            } else {
-                p.overlay = Some(Overlay::Conflict { plan });
-                vec![]
+                return start_transfer(id, &plan, ConflictChoice::Overwrite);
             }
+            p.overlay = Some(Overlay::Conflict { plan });
+            vec![]
         }
         PaneMsg::PasteVirtualRead { entries } => {
             // RDP/Outlook の仮想ファイル (ソースパスなし)。常にコピー動作 —
@@ -326,7 +331,11 @@ pub fn update_pane(p: &mut PaneState, id: PaneId, locked: bool, msg: PaneMsg) ->
             if paths.is_empty() {
                 return vec![];
             }
-            vec![Effect::DeleteToTrash { paths }]
+            vec![Effect::DeleteToTrash {
+                pane: id,
+                paths,
+                moved: false,
+            }]
         }
         PaneMsg::Undo => vec![Effect::PerformUndo],
         PaneMsg::StatusMsg(s) => {
@@ -426,8 +435,26 @@ fn clipboard_write(p: &PaneState, op: &str) -> Vec<Effect> {
     }]
 }
 
-fn existing_names(p: &PaneState) -> std::collections::BTreeSet<String> {
-    p.entries.iter().map(|e| e.name.to_string()).collect()
+fn existing_names(p: &PaneState) -> transfer::NameSet {
+    p.entries.iter().map(|e| &e.name).collect()
+}
+
+/// 衝突の選択を反映して転送ジョブの Effect を作る (実行する項目が無ければ空)。
+pub(crate) fn start_transfer(
+    pane: PaneId,
+    plan: &transfer::TransferPlan,
+    choice: ConflictChoice,
+) -> Vec<Effect> {
+    let items = transfer::resolve_conflicts(plan, choice);
+    if items.is_empty() {
+        vec![]
+    } else {
+        vec![Effect::SpawnJob {
+            pane,
+            op: plan.op,
+            items,
+        }]
+    }
 }
 
 /// オーバーレイ表示中のメッセージ処理。`None` を返すと通常処理へフォールスルー。
@@ -674,21 +701,13 @@ fn update_overlay(
         },
         Overlay::Conflict { plan } => match msg {
             PaneMsg::Conflict(choice) => {
-                let plan = plan.clone();
+                let mut plan = plan.clone();
                 p.overlay = None;
-                if *choice == ConflictChoice::Cancel {
-                    return Some(vec![]);
+                // ダイアログを開いている間に増えた名前も連番の対象から外す
+                if plan.dest == p.cur_path {
+                    plan.existing.extend(p.entries.iter().map(|e| &e.name));
                 }
-                let existing = existing_names(p);
-                let items = transfer::resolve_conflicts(&plan, *choice, &existing);
-                if items.is_empty() {
-                    return Some(vec![]);
-                }
-                Some(vec![Effect::SpawnJob {
-                    pane: id,
-                    op: plan.op,
-                    items,
-                }])
+                Some(start_transfer(id, &plan, *choice))
             }
             PaneMsg::ClearSelection => {
                 p.overlay = None;
@@ -713,6 +732,18 @@ fn update_overlay(
                     dest: plan.dest,
                     entries,
                 }])
+            }
+            PaneMsg::ClearSelection => {
+                p.overlay = None;
+                Some(vec![])
+            }
+            _ => Some(vec![]),
+        },
+        Overlay::DeleteForever { paths } => match msg {
+            PaneMsg::ConfirmDeleteForever => {
+                let paths = std::mem::take(paths);
+                p.overlay = None;
+                Some(vec![Effect::DeleteForever { pane: id, paths }])
             }
             PaneMsg::ClearSelection => {
                 p.overlay = None;
@@ -1168,6 +1199,7 @@ fn set_path_and_load(p: &mut PaneState, id: PaneId, path: std::path::PathBuf) ->
     p.selected.clear();
     p.pending_cursor_name = None;
     p.pending_click = None;
+    p.typed = Default::default();
     p.scroll_offset = 0.0;
     start_load(p, id, path)
 }
@@ -1401,6 +1433,148 @@ mod tests {
         let sel: Vec<_> = p.selected.iter().map(|&i| &*p.entries[i].name).collect();
         assert_eq!(sel, ["c.txt", "b.txt"]);
         assert_eq!(p.cursor.map(|i| &*p.entries[i].name), Some("c.txt"));
+    }
+
+    /// (打つ文字, 時刻) を順に送り、各打鍵後のカーソル行の名前を返す。
+    fn type_keys(p: &mut PaneState, keys: &[(&str, u64)]) -> Vec<String> {
+        keys.iter()
+            .map(|&(text, at_ms)| {
+                let msg = PaneMsg::TypeAhead {
+                    text: text.into(),
+                    at_ms,
+                };
+                assert!(update_pane(p, PaneId::default(), false, msg).is_empty());
+                let list = match &p.search {
+                    Some(s) if s.showing => &s.hits,
+                    _ => &p.entries,
+                };
+                p.cursor.map_or("-".into(), |i| list[i].name.to_string())
+            })
+            .collect()
+    }
+
+    fn typing_pane() -> PaneState {
+        pane_with(&[
+            ("docs", true),
+            ("alpha.txt", false),
+            ("Delta.txt", false),
+            ("dock.txt", false),
+            ("my file.txt", false),
+            ("myth.txt", false),
+        ])
+    }
+
+    #[test]
+    fn typing_jumps_to_the_row_starting_with_the_text() {
+        let mut p = typing_pane();
+        assert_eq!(type_keys(&mut p, &[("M", 0)]), ["my file.txt"]);
+        assert_eq!(p.selected.iter().copied().collect::<Vec<_>>(), [4]);
+        assert_eq!(p.anchor, Some(4));
+        // 続けて打つと絞り込む (今の行が条件を満たすなら動かない)。空白も途中なら文字
+        let mut p = typing_pane();
+        assert_eq!(
+            type_keys(&mut p, &[("m", 0), ("y", 900), ("t", 1800)]),
+            ["my file.txt", "my file.txt", "myth.txt"]
+        );
+        let mut p = typing_pane();
+        assert_eq!(
+            type_keys(&mut p, &[("m", 0), ("y", 10), (" ", 20)]),
+            ["my file.txt", "my file.txt", "my file.txt"]
+        );
+        // 一致しなければ動かない
+        assert_eq!(type_keys(&mut p, &[("z", 9_000)]), ["my file.txt"]);
+    }
+
+    #[test]
+    fn typing_the_same_letter_cycles_through_matches() {
+        let mut p = typing_pane();
+        assert_eq!(
+            type_keys(&mut p, &[("d", 0), ("d", 100), ("d", 200), ("d", 300)]),
+            ["docs", "Delta.txt", "dock.txt", "docs"]
+        );
+    }
+
+    #[test]
+    fn typing_after_a_pause_starts_over() {
+        let mut p = typing_pane();
+        assert_eq!(
+            type_keys(&mut p, &[("d", 0), ("m", 1_001)]),
+            ["docs", "my file.txt"]
+        );
+    }
+
+    #[test]
+    fn typing_starts_over_in_another_folder() {
+        let mut p = typing_pane();
+        type_keys(&mut p, &[("d", 0)]);
+        navigate(&mut p, PaneId::default(), PathBuf::from("C:\\other"));
+        let generation = p.load_gen;
+        update_pane(
+            &mut p,
+            PaneId::default(),
+            false,
+            PaneMsg::Loaded {
+                generation,
+                entries: vec![entry("do", true), entry("other", true)],
+            },
+        );
+        assert_eq!(type_keys(&mut p, &[("o", 100)]), ["other"]);
+    }
+
+    #[test]
+    fn typing_ignores_a_lone_space_and_an_empty_list() {
+        let mut p = typing_pane();
+        assert_eq!(type_keys(&mut p, &[(" ", 0)]), ["-"]);
+        let mut p = pane_with(&[]);
+        assert_eq!(type_keys(&mut p, &[("a", 0)]), ["-"]);
+    }
+
+    #[test]
+    fn typing_moves_within_search_results() {
+        let mut p = typing_pane();
+        p.search = Some(SearchUi {
+            showing: true,
+            hits: vec![entry("x.txt", false), entry("dx.txt", false)],
+            ..Default::default()
+        });
+        assert_eq!(type_keys(&mut p, &[("d", 0)]), ["dx.txt"]);
+    }
+
+    #[test]
+    fn disk_free_is_shown_only_for_the_current_drive() {
+        let free = |p: &mut PaneState, path: &str, bytes| {
+            let path = PathBuf::from(path);
+            update_pane(
+                p,
+                PaneId::default(),
+                false,
+                PaneMsg::DiskFree { path, bytes },
+            );
+            p.disk_free()
+        };
+        let mut p = pane_with(&[]); // C:\\root
+        assert_eq!(p.disk_free(), None);
+        assert_eq!(free(&mut p, "C:\\root", 10), Some(10));
+        // 同じドライブ内の移動では表示を保つ (ちらつかせない)
+        navigate(&mut p, PaneId::default(), PathBuf::from("C:\\other"));
+        assert_eq!(p.disk_free(), Some(10));
+        // 別ドライブへ移ったら届くまで出さない。前のドライブの遅れた結果も使わない
+        navigate(&mut p, PaneId::default(), PathBuf::from("D:\\data"));
+        assert_eq!(p.disk_free(), None);
+        assert_eq!(free(&mut p, "C:\\other", 11), None);
+        // 移動に失敗して元のドライブへ戻ったら、元の値が出る
+        let generation = p.load_gen;
+        p.loaded_path = Some(PathBuf::from("C:\\other"));
+        update_pane(
+            &mut p,
+            PaneId::default(),
+            false,
+            PaneMsg::LoadFailed {
+                generation,
+                error: "x".into(),
+            },
+        );
+        assert_eq!(p.disk_free(), Some(10));
     }
 
     #[test]
@@ -2373,6 +2547,42 @@ mod tests {
         assert!(p.overlay.is_none());
     }
 
+    fn paste(p: &mut PaneState, paths: &[&str], op: &str) -> Vec<Effect> {
+        update_pane(
+            p,
+            PaneId::default(),
+            false,
+            PaneMsg::PasteRead {
+                paths: paths.iter().map(|s| s.to_string()).collect(),
+                op: op.into(),
+            },
+        )
+    }
+
+    #[test]
+    fn paste_asks_when_names_differ_only_in_case() {
+        // Windows は report.txt と Report.txt を同じファイルとして扱う —
+        // 別名とみなすと確認なしで上書きしてしまう
+        let mut p = pane_with(&[("Report.txt", false)]);
+        let fx = paste(&mut p, &["D:\\src\\report.txt"], "copy");
+        assert!(fx.is_empty(), "確認なしで実行した: {fx:?}");
+        assert!(matches!(p.overlay, Some(Overlay::Conflict { .. })));
+    }
+
+    #[test]
+    fn paste_into_own_subtree_is_refused_with_a_reason() {
+        // フォルダ自身 / その中で貼り付けると無限に入れ子になる
+        for src in ["C:\\root", "c:\\ROOT", "C:\\"] {
+            let mut p = pane_with(&[]);
+            let fx = paste(&mut p, &[src], "copy");
+            assert!(fx.is_empty(), "{src}: {fx:?}");
+            assert!(p.status_msg.is_some(), "{src}: 理由が出ていない");
+        }
+        // 名前が前方一致するだけの兄弟フォルダは対象外
+        let mut p = pane_with(&[]);
+        assert_eq!(paste(&mut p, &["C:\\roo"], "copy").len(), 1);
+    }
+
     #[test]
     fn properties_menu_targets_row_or_current_folder() {
         // 行の上 → その行のプロパティ (最下部固定 — ADR 0007 追記)
@@ -2585,16 +2795,39 @@ mod tests {
         assert_eq!(
             fx,
             vec![Effect::DeleteToTrash {
+                pane: PaneId::default(),
                 paths: vec![
                     PathBuf::from("C:\\root\\a.txt"),
                     PathBuf::from("C:\\root\\b.txt")
                 ],
+                moved: false,
             }]
         );
         // 選択なしなら何も出ない
         p.clear_selection();
         assert!(update_pane(&mut p, PaneId::default(), false, PaneMsg::RequestCut).is_empty());
         assert!(update_pane(&mut p, PaneId::default(), false, PaneMsg::RequestDelete).is_empty());
+    }
+
+    #[test]
+    fn job_summary_shows_the_total_only_once_it_is_known() {
+        let mut job = JobStatus {
+            id: 1,
+            kind: "copy".into(),
+            done_files: 12,
+            total_files: 0,
+            done_bytes: 0,
+            total_bytes: 0,
+            current: r"C:\src\a.txt".into(),
+        };
+        // 数え終わるまでは「12/0」のような分数にしない
+        assert_eq!(job.summary(), "コピー中: 12 件 (全体を計算中) — a.txt");
+        job.total_files = 30;
+        assert_eq!(job.summary(), "コピー中: 12/30 — a.txt");
+        job.kind = "move".into();
+        assert_eq!(job.summary(), "移動中: 12/30 — a.txt");
+        job.kind = "delete".into();
+        assert_eq!(job.summary(), "削除中: 12/30 — a.txt");
     }
 
     #[test]

@@ -933,6 +933,88 @@ fn search_shortcut_opens_search_bar() {
     );
 }
 
+/// フッタに選択の合計サイズと空き容量が出て、狭いペインでも高さが変わらない。
+#[test]
+fn footer_shows_size_and_free_space_on_one_line() {
+    let _g = shared();
+    let (mut app, _) = boot_with_selected_rows(); // 1 バイト × 3 件を選択
+    let pane = app::focused_pane_for_test(&app);
+    let footer_y = |app: &App, width: f32, label: &str| {
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(width, 600.0),
+            app::view(app),
+        );
+        ui.find(label)
+            .unwrap_or_else(|e| panic!("「{label}」が無い: {e}"))
+            .bounds()
+            .y
+    };
+    let selected = "3 項目 / 3 個を選択 (3 B)";
+    let wide = footer_y(&app, 1200.0, selected);
+    let path = app::cur_path_for_test(&app).into();
+    let bytes = 5 * 1024 * 1024 * 1024;
+    let _ = app::update(
+        &mut app,
+        Msg::Core(AppMsg::Pane(
+            pane,
+            fastfiler_core::PaneMsg::DiskFree { path, bytes },
+        )),
+    );
+    assert_eq!(footer_y(&app, 1200.0, "空き 5.0 GB"), wide);
+    assert_eq!(footer_y(&app, 360.0, selected), wide, "折り返している");
+}
+
+/// 文字キーで行へ飛ぶ。修飾キーとの組み合わせと入力欄の操作中は飛ばない。
+#[test]
+fn letter_keys_jump_in_the_list() {
+    use iced::keyboard::{key::Named, Key, Modifiers};
+    let _g = shared();
+    let (mut app, _) = boot_with_selected_rows();
+    let type_char = |app: &mut App, key: Key, text: &str, modifiers: Modifiers| {
+        let iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
+            key,
+            modified_key,
+            physical_key,
+            location,
+            repeat,
+            modifiers,
+            ..
+        }) = key_pressed(key, modifiers)
+        else {
+            unreachable!()
+        };
+        let _ = app::update(
+            app,
+            Msg::Key(iced::keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                physical_key,
+                location,
+                repeat,
+                modifiers,
+                text: Some(text.into()),
+            }),
+        );
+        app::selection_for_test(app)
+    };
+    let ch = |c: &str| Key::Character(c.into());
+    assert_eq!(type_char(&mut app, ch("b"), "b", Modifiers::empty()), [1]);
+    // Alt / Ctrl 付きは飛ばない (Ctrl+A などの割り当て済みは別の働き)
+    assert_eq!(type_char(&mut app, ch("c"), "c", Modifiers::ALT), [1]);
+    assert_eq!(type_char(&mut app, ch("q"), "\u{11}", Modifiers::CTRL), [1]);
+    // 制御文字を伴うキー (Tab など) も対象外
+    let tab = Key::Named(Named::Tab);
+    assert_eq!(type_char(&mut app, tab, "\t", Modifiers::empty()), [1]);
+    // 入力モーダルを開いている間は一覧を動かさない
+    let pane = app::focused_pane_for_test(&app);
+    let _ = app::update(
+        &mut app,
+        Msg::Core(AppMsg::Pane(pane, fastfiler_core::PaneMsg::OpenNewFile)),
+    );
+    assert_eq!(type_char(&mut app, ch("a"), "a", Modifiers::empty()), [1]);
+}
+
 // ---- スクロールバー (自前 widget 単体を Simulator に載せて入力列を流す) ----
 
 use fastfiler_core::tree::{TreeChild, TreeMsg, TreeState};
@@ -1137,4 +1219,53 @@ fn tree_scrollbar_track_press_repeats_while_held() {
         (s[0] - 300.0).abs() < 0.5,
         "1 ページ (=300px) 送りでない: {s:?}"
     );
+}
+
+#[test]
+fn deleting_without_a_trash_asks_first() {
+    let _g = shared();
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("a.txt");
+    std::fs::write(&file, b"a").unwrap();
+    let mut app = boot_at(tmp.path());
+    let ask = |app: &mut App| {
+        let pane = app::focused_pane_for_test(app);
+        let paths = vec![file.clone()];
+        let msg = AppMsg::NoTrash {
+            pane,
+            paths,
+            moved: false,
+        };
+        let _ = app::update(app, Msg::Core(msg));
+        let mut ui = simulator(app::view(app));
+        ui.find("完全に削除しますか?").expect("確認が出ない");
+        ui.find("「a.txt」").expect("何を消すか分からない");
+    };
+    let closed = |app: &App| {
+        simulator(app::view(app))
+            .find("完全に削除しますか?")
+            .is_err()
+    };
+
+    // 「やめる」と Enter では消えない
+    ask(&mut app);
+    let enter = iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter);
+    if let iced::Event::Keyboard(ev) = key_pressed(enter, Default::default()) {
+        let _ = app::update(&mut app, Msg::Key(ev));
+    }
+    assert!(!closed(&app), "Enter で確定した");
+    click_and_apply(&mut app, "やめる");
+    assert!(closed(&app));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(file.exists(), "やめたのに消えた");
+
+    // 「完全に削除」で消える
+    ask(&mut app);
+    click_and_apply(&mut app, "完全に削除");
+    assert!(closed(&app));
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while file.exists() {
+        assert!(std::time::Instant::now() < limit, "消えない");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }

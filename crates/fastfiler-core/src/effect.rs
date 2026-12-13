@@ -69,8 +69,17 @@ pub enum Effect {
         dir: PathBuf,
         name: String,
     },
-    /// ごみ箱へ送る。成功時は Undo 記録 (実行側)。
+    /// ごみ箱へ送る。成功時は Undo 記録 (実行側)。ごみ箱に入らない場所の項目
+    /// (ネットワークなど) は消さずに `AppMsg::NoTrash` で返す。
     DeleteToTrash {
+        pane: PaneId,
+        paths: Vec<PathBuf>,
+        /// 移動の後始末 (中身は写し終えている) — ごみ箱が無くても確認せずに消す。
+        moved: bool,
+    },
+    /// ごみ箱を使わずに消すジョブ (確認済み。元には戻せない)。
+    DeleteForever {
+        pane: PaneId,
         paths: Vec<PathBuf>,
     },
     /// Undo スタックの先頭を取り消す (実行側が逆操作)。
@@ -124,11 +133,11 @@ pub enum Effect {
     ShowProperties {
         path: PathBuf,
     },
-    /// 外部 (OLE) からの移動: Copy ジョブ + 完了後にソースをゴミ箱 (実行側が分解)。
-    /// 受信側の rename はドラッグ直後のソースロックと衝突するため使わない。
-    SpawnExternalMove {
+    /// 表示していないフォルダ (フォルダ行) へのドロップ: 同名の有無を調べるため
+    /// 宛先の名前一覧を取り、`DragMsg::DestListed` で返す。
+    ListDropDest {
         pane: PaneId,
-        items: Vec<(PathBuf, PathBuf)>,
+        req: crate::transfer::DropRequest,
     },
     /// ドロップメニュー確定後の転送 (update_app が衝突検出込みで展開する)。
     DropTransfer {

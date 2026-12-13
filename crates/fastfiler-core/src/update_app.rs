@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use crate::app_model::{AppModel, TAB_W_MAX, TAB_W_MIN};
 use crate::bsp::SplitDir;
 use crate::effect::Effect;
-use crate::model::PaneId;
+use crate::model::{Overlay, PaneId};
 use crate::msg::PaneMsg;
+use crate::transfer::ConflictChoice;
 use crate::tree::TreeMsg;
-use crate::update::{navigate, update_pane};
+use crate::update::{navigate, start_transfer, update_pane};
 
 #[derive(Debug, Clone)]
 pub enum AppMsg {
@@ -21,6 +22,13 @@ pub enum AppMsg {
     Tree(TreeMsg),
     /// 内部 D&D (F-601/F-604/F-605)。
     Drag(DragMsg),
+    /// 削除を頼まれた項目のうち、ごみ箱に入らず完全に消えるもの
+    /// (`Effect::DeleteToTrash` の返し。まだ消していない)。
+    NoTrash {
+        pane: PaneId,
+        paths: Vec<PathBuf>,
+        moved: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +63,13 @@ pub enum DragMsg {
         right_button: bool,
         at: (f32, f32),
         commands: Vec<crate::menu::CommandInfo>,
+    },
+    /// 宛先フォルダの中身が分かった (`Effect::ListDropDest` の返し)。
+    DestListed {
+        pane: PaneId,
+        req: crate::transfer::DropRequest,
+        /// Err = 宛先を読めなかった理由。
+        names: Result<Vec<String>, String>,
     },
     /// 外部への OLE ドラッグが MOVE で完了した (F-606: 安全側削除)。
     ExternalMoveDone { paths: Vec<std::path::PathBuf> },
@@ -102,10 +117,25 @@ pub enum TabMsg {
 /// アプリ全体の入力を処理する。ペイン宛はロック状態を添えて `update_pane` へ委譲し、
 /// ロックタブからの `OpenTabFor` はここで新タブに展開する (F-104)。
 pub fn update_app(m: &mut AppModel, msg: AppMsg) -> Vec<Effect> {
+    let fx = dispatch(m, msg);
+    open_waiting_dialog(m);
+    fx
+}
+
+fn dispatch(m: &mut AppModel, msg: AppMsg) -> Vec<Effect> {
     match msg {
+        AppMsg::NoTrash { pane, paths, moved } => {
+            let pane = alive_or_focused(m, pane);
+            if moved {
+                return vec![Effect::DeleteForever { pane, paths }];
+            }
+            m.waiting_dialogs
+                .push_back((pane, Overlay::DeleteForever { paths }));
+            vec![]
+        }
         AppMsg::Focused(pmsg) => {
             let id = m.focused_pane();
-            update_app(m, AppMsg::Pane(id, pmsg))
+            dispatch(m, AppMsg::Pane(id, pmsg))
         }
         AppMsg::Pane(id, pmsg) => {
             // 閉じたペインへの遅延メッセージ (Task/Subscription 残り) は無害に捨てる
@@ -245,7 +275,7 @@ fn update_drag(m: &mut AppModel, msg: DragMsg) -> Vec<Effect> {
             };
             let dest = p.cur_path.clone();
             // 自分のフォルダへのドロップは無視 (エクスプローラ同様)
-            if paths.iter().all(|src| src.parent() == Some(dest.as_path())) {
+            if paths.iter().all(|src| transfer::is_directly_in(src, &dest)) {
                 return vec![];
             }
             if right_button {
@@ -260,17 +290,31 @@ fn update_drag(m: &mut AppModel, msg: DragMsg) -> Vec<Effect> {
                 return vec![];
             }
             let op = if effect == 2 {
-                TransferOp::Move
+                TransferOp::ExternalMove
             } else {
                 TransferOp::Copy
             };
-            start_drop_transfer_ext(m, pane, op, paths, dest, true)
+            start_drop_transfer(m, pane, op, paths, dest)
         }
+        DragMsg::DestListed { pane, req, names } => match names {
+            Ok(names) => run_drop_request(m, pane, req, names.into_iter().collect()),
+            // 中身が分からないまま始めると確認なしの上書きになり得るので、やめて知らせる
+            Err(e) => {
+                let pane = alive_or_focused(m, pane);
+                m.panes[pane].status_msg = Some(format!("ドロップ先を確認できません: {e}"));
+                vec![]
+            }
+        },
         DragMsg::ExternalMoveDone { paths } => {
             // 外部への MOVE 完了: PerformedDropEffect==MOVE のときだけ呼ばれる
             // (判定は domain ole_dnd — F-606 の安全側削除)。元をゴミ箱へ送る
-            // (完全削除より安全側に倒す。エクスプローラの挙動とも一致)
-            vec![Effect::DeleteToTrash { paths }]
+            // (完全削除より安全側に倒す。エクスプローラの挙動とも一致)。写せたかは
+            // 相手のアプリ任せなので、ごみ箱が無ければ消す前に確認する
+            vec![Effect::DeleteToTrash {
+                pane: m.focused_pane(),
+                paths,
+                moved: false,
+            }]
         }
         DragMsg::Dropped {
             pane,
@@ -323,50 +367,70 @@ pub(crate) fn start_drop_transfer(
     paths: Vec<std::path::PathBuf>,
     dest: std::path::PathBuf,
 ) -> Vec<Effect> {
-    start_drop_transfer_ext(m, pane, op, paths, dest, false)
-}
-
-/// `external_move` = 外部 (OLE) 発の移動: Copy + ソース削除に分解する
-/// (受信側 rename はエクスプローラのソースロックと共有違反になる)。
-pub(crate) fn start_drop_transfer_ext(
-    m: &mut AppModel,
-    pane: PaneId,
-    op: crate::transfer::TransferOp,
-    paths: Vec<std::path::PathBuf>,
-    dest: std::path::PathBuf,
-    external_move: bool,
-) -> Vec<Effect> {
-    use crate::transfer::{self, ConflictChoice};
-    let Some(p) = m.panes.get_mut(pane) else {
+    let Some(p) = m.panes.get(pane) else {
         return vec![];
     };
     // 自己ネストのガード: ドラッグ項目自身/その配下へのドロップは不正 (フォルダを
     // 自分の子孫へ移動/コピーしてしまう)。エクスプローラ同様 no-op にする
-    if paths.iter().any(|src| dest.starts_with(src)) {
+    if crate::transfer::nests_into_itself(&paths, &dest) {
         return vec![];
     }
-    // dest がペインの表示フォルダと違う (フォルダ行ドロップ) 場合、既存名は不明 →
-    // 空集合で計画し衝突は上書き確認なしになるため、表示フォルダのときだけ検出する。
-    // フォルダ行ドロップの衝突は domain のジョブが上書きで処理 (GPUI 版と同等)。
-    let existing: std::collections::BTreeSet<String> = if dest == p.cur_path {
-        p.entries.iter().map(|e| e.name.to_string()).collect()
-    } else {
-        Default::default()
-    };
-    let plan = transfer::plan_transfer(op, &paths, &dest, &existing);
-    if plan.items.is_empty() {
-        return vec![];
+    // フォルダ行へのドロップは宛先の中身がまだ分からない — 一覧を取ってから続ける
+    // (分からないまま始めると同名ファイルを確認なしで上書きする)
+    let existing = (dest == p.cur_path).then(|| p.entries.iter().map(|e| &e.name).collect());
+    let req = crate::transfer::DropRequest { op, paths, dest };
+    match existing {
+        Some(existing) => run_drop_request(m, pane, req, existing),
+        None => vec![Effect::ListDropDest { pane, req }],
     }
+}
+
+/// 宛先にある名前が揃った状態でドロップの転送を始める。衝突があれば確認待ちに
+/// 加える (表示は `open_waiting_dialog`)。
+fn run_drop_request(
+    m: &mut AppModel,
+    pane: PaneId,
+    req: crate::transfer::DropRequest,
+    existing: crate::transfer::NameSet,
+) -> Vec<Effect> {
+    let pane = alive_or_focused(m, pane);
+    let plan = crate::transfer::plan_transfer(req.op, &req.paths, &req.dest, existing);
     if plan.conflicts.is_empty() {
-        let items = transfer::resolve_conflicts(&plan, ConflictChoice::Overwrite, &existing);
-        if external_move && op == transfer::TransferOp::Move {
-            return vec![Effect::SpawnExternalMove { pane, items }];
-        }
-        vec![Effect::SpawnJob { pane, op, items }]
+        return start_transfer(pane, &plan, ConflictChoice::Overwrite);
+    }
+    m.waiting_dialogs
+        .push_back((pane, Overlay::Conflict { plan }));
+    vec![]
+}
+
+/// 宛先の一覧を待つ間に閉じられたペインの代わりに、今のペインを使う。
+fn alive_or_focused(m: &AppModel, pane: PaneId) -> PaneId {
+    if m.panes.contains_key(pane) {
+        pane
     } else {
-        p.overlay = Some(crate::model::Overlay::Conflict { plan });
-        m.tabs[m.active].focused = pane;
-        vec![]
+        m.focused_pane()
+    }
+}
+
+/// 待っている確認があり、ほかに何も開いていなければダイアログを出す
+/// (開いている入力欄や確認を置き換えると、入力や先の操作が黙って消える)。
+fn open_waiting_dialog(m: &mut AppModel) {
+    let Some(&(owner, _)) = m.waiting_dialogs.front() else {
+        return;
+    };
+    let pane = alive_or_focused(m, owner);
+    let busy = |id: PaneId| m.panes[id].overlay.is_some();
+    if busy(pane) || busy(m.focused_pane()) {
+        return;
+    }
+    if let Some((_, dialog)) = m.waiting_dialogs.pop_front() {
+        m.panes[pane].overlay = Some(dialog);
+    }
+    // ダイアログはフォーカスペインのものしか描画されない。待つ間にタブを
+    // 切り替えられていても見えるよう、持ち主のタブごと前に出す
+    if let Some(tab) = tab_of(m, pane) {
+        m.active = tab;
+        m.tabs[tab].focused = pane;
     }
 }
 
@@ -506,6 +570,7 @@ fn tab_of(m: &AppModel, id: PaneId) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::msg::PaneMsg;
+    use crate::transfer::TransferOp;
 
     fn model() -> AppModel {
         let mut m = AppModel::new(PathBuf::from("C:\\root"));
@@ -737,7 +802,6 @@ mod tests {
 
     #[test]
     fn drop_into_own_subtree_is_rejected() {
-        use crate::transfer::TransferOp;
         let mut m = AppModel::new(std::path::PathBuf::from(r"C:\a"));
         let pane = m.focused_pane();
         // C:\a\sub をドラッグして dest = 自分自身 / 自分の配下
@@ -760,9 +824,250 @@ mod tests {
         assert!(fx.is_empty());
     }
 
+    /// `C:\\root` のペインから、フォルダ行 (= 中身を表示していない宛先) へ落とす。
+    fn drop_on_folder_row(m: &mut AppModel, op: TransferOp) -> Vec<Effect> {
+        let pane = m.focused_pane();
+        start_drop_transfer(
+            m,
+            pane,
+            op,
+            vec![PathBuf::from(r"C:\root\a.txt")],
+            PathBuf::from(r"C:\root\sub"),
+        )
+    }
+
+    /// 宛先の一覧が返ってきたことにする。
+    fn answer(m: &mut AppModel, fx: Vec<Effect>, names: &[&str]) -> Vec<Effect> {
+        let [Effect::ListDropDest { pane, req }] = fx.as_slice() else {
+            panic!("先に宛先の一覧を取るはず: {fx:?}");
+        };
+        update_app(
+            m,
+            AppMsg::Drag(DragMsg::DestListed {
+                pane: *pane,
+                req: req.clone(),
+                names: Ok(names.iter().map(|s| s.to_string()).collect()),
+            }),
+        )
+    }
+
+    #[test]
+    fn drop_on_folder_row_asks_before_overwriting() {
+        use crate::transfer::ConflictChoice;
+        let mut m = model();
+        let fx = drop_on_folder_row(&mut m, TransferOp::Move);
+        let fx = answer(&mut m, fx, &["A.TXT"]);
+        assert!(fx.is_empty(), "確認なしで実行した: {fx:?}");
+        let pane = m.focused_pane();
+        assert!(matches!(
+            m.panes[pane].overlay,
+            Some(crate::model::Overlay::Conflict { .. })
+        ));
+        // 別名は宛先フォルダの中身を基準に振る
+        let fx = update_app(
+            &mut m,
+            AppMsg::Pane(pane, PaneMsg::Conflict(ConflictChoice::RenameBoth)),
+        );
+        assert_eq!(
+            fx,
+            vec![Effect::SpawnJob {
+                pane,
+                op: crate::transfer::TransferOp::Move,
+                items: vec![(
+                    PathBuf::from(r"C:\root\a.txt"),
+                    PathBuf::from(r"C:\root\sub\a (2).txt")
+                )],
+            }]
+        );
+    }
+
+    #[test]
+    fn drop_on_folder_row_runs_at_once_without_conflict() {
+        let mut m = model();
+        let fx = drop_on_folder_row(&mut m, TransferOp::Move);
+        let fx = answer(&mut m, fx, &["other.txt"]);
+        assert!(matches!(fx.as_slice(), [Effect::SpawnJob { .. }]), "{fx:?}");
+    }
+
+    #[test]
+    fn external_move_stays_external_after_the_conflict_dialog() {
+        use crate::transfer::ConflictChoice;
+        let mut m = model();
+        let fx = drop_on_folder_row(&mut m, TransferOp::ExternalMove);
+        answer(&mut m, fx, &["a.txt"]);
+        let fx = update_app(
+            &mut m,
+            AppMsg::Focused(PaneMsg::Conflict(ConflictChoice::Overwrite)),
+        );
+        assert!(
+            matches!(
+                fx.as_slice(),
+                [Effect::SpawnJob {
+                    op: TransferOp::ExternalMove,
+                    ..
+                }]
+            ),
+            "{fx:?}"
+        );
+    }
+
+    fn no_trash(m: &mut AppModel, pane: PaneId, moved: bool) -> Vec<Effect> {
+        let paths = vec![PathBuf::from(r"\\nas\data\a.txt")];
+        update_app(m, AppMsg::NoTrash { pane, paths, moved })
+    }
+
+    fn asks_to_delete_forever(m: &AppModel, pane: PaneId) -> bool {
+        matches!(
+            m.panes[pane].overlay,
+            Some(crate::model::Overlay::DeleteForever { .. })
+        )
+    }
+
+    #[test]
+    fn items_without_a_trash_are_deleted_only_after_confirmation() {
+        let mut m = model();
+        let pane = m.focused_pane();
+        let esc = AppMsg::Focused(PaneMsg::ClearSelection);
+        let confirm = AppMsg::Focused(PaneMsg::ConfirmDeleteForever);
+
+        assert!(no_trash(&mut m, pane, false).is_empty(), "確認の前に消した");
+        assert!(asks_to_delete_forever(&m, pane));
+        // ほかの操作では消えない
+        assert!(update_app(&mut m, AppMsg::Focused(PaneMsg::RequestDelete)).is_empty());
+        assert!(asks_to_delete_forever(&m, pane));
+        // Esc でやめる。閉じた後に遅れて届いた確定も無視する
+        assert!(update_app(&mut m, esc).is_empty());
+        assert!(m.panes[pane].overlay.is_none());
+        assert!(update_app(&mut m, confirm.clone()).is_empty());
+
+        no_trash(&mut m, pane, false);
+        assert_eq!(
+            update_app(&mut m, confirm),
+            vec![Effect::DeleteForever {
+                pane,
+                paths: vec![PathBuf::from(r"\\nas\data\a.txt")],
+            }]
+        );
+        assert!(m.panes[pane].overlay.is_none());
+    }
+
+    #[test]
+    fn delete_confirmation_waits_and_shows_up_on_its_own_tab() {
+        let mut m = model();
+        let pane = m.focused_pane();
+        update_app(&mut m, AppMsg::Tab(TabMsg::Add));
+        // 名前の入力中に届いても、入力を消さない
+        update_app(&mut m, AppMsg::Focused(PaneMsg::OpenNewFile));
+        no_trash(&mut m, pane, false);
+        assert_eq!(m.active, 1);
+        update_app(&mut m, AppMsg::Focused(PaneMsg::ModalCancel));
+        assert_eq!((m.active, m.focused_pane()), (0, pane));
+        assert!(asks_to_delete_forever(&m, pane));
+    }
+
+    #[test]
+    fn sources_of_a_finished_move_are_deleted_without_asking() {
+        let mut m = model();
+        let pane = m.focused_pane();
+        let fx = no_trash(&mut m, pane, true);
+        assert!(
+            matches!(fx.as_slice(), [Effect::DeleteForever { .. }]),
+            "{fx:?}"
+        );
+        assert!(m.panes[pane].overlay.is_none());
+    }
+
+    #[test]
+    fn conflict_dialog_appears_even_after_switching_tabs() {
+        // 宛先の一覧を待つ間にタブを切り替えても、確認は見える所に出る
+        let mut m = model();
+        let pane = m.focused_pane();
+        let fx = drop_on_folder_row(&mut m, TransferOp::Move);
+        update_app(&mut m, AppMsg::Tab(TabMsg::Add));
+        assert_eq!(m.active, 1);
+        answer(&mut m, fx, &["a.txt"]);
+        assert_eq!((m.active, m.focused_pane()), (0, pane));
+    }
+
+    fn conflict_source(m: &AppModel, pane: PaneId) -> Option<PathBuf> {
+        match &m.panes[pane].overlay {
+            Some(crate::model::Overlay::Conflict { plan }) => Some(plan.items[0].from.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn conflict_dialog_waits_until_the_open_dialog_closes() {
+        use crate::transfer::ConflictChoice;
+        let mut m = model();
+        let pane = m.focused_pane();
+        let first = drop_on_folder_row(&mut m, TransferOp::Move);
+        let second = start_drop_transfer(
+            &mut m,
+            pane,
+            crate::transfer::TransferOp::Copy,
+            vec![PathBuf::from(r"D:\b.txt")],
+            PathBuf::from(r"C:\root\sub"),
+        );
+        // 名前の入力中に届いても、入力を消さない
+        update_app(&mut m, AppMsg::Focused(PaneMsg::OpenNewFile));
+        answer(&mut m, first, &["a.txt"]);
+        answer(&mut m, second, &["b.txt"]);
+        assert!(matches!(
+            m.panes[pane].overlay,
+            Some(crate::model::Overlay::Modal { .. })
+        ));
+        // 閉じたら届いた順に 1 つずつ確認する
+        update_app(&mut m, AppMsg::Focused(PaneMsg::ModalCancel));
+        assert_eq!(
+            conflict_source(&m, pane),
+            Some(PathBuf::from(r"C:\root\a.txt"))
+        );
+        let choose = |m: &mut AppModel, c| update_app(m, AppMsg::Focused(PaneMsg::Conflict(c)));
+        assert!(choose(&mut m, ConflictChoice::Cancel).is_empty());
+        assert_eq!(conflict_source(&m, pane), Some(PathBuf::from(r"D:\b.txt")));
+        assert_eq!(choose(&mut m, ConflictChoice::Overwrite).len(), 1);
+        assert!(m.panes[pane].overlay.is_none());
+    }
+
+    #[test]
+    fn drop_survives_closing_its_pane() {
+        // 宛先の一覧を待つ間にタブを閉じても、頼んだ転送は黙って消えない
+        for (names, asks) in [(vec!["other.txt"], false), (vec!["a.txt"], true)] {
+            let mut m = model();
+            let fx = drop_on_folder_row(&mut m, TransferOp::Move);
+            update_app(&mut m, AppMsg::Tab(TabMsg::Add));
+            update_app(&mut m, AppMsg::Tab(TabMsg::Close(0)));
+            let now = m.focused_pane();
+            let fx = answer(&mut m, fx, &names);
+            assert_eq!(conflict_source(&m, now).is_some(), asks);
+            let started = matches!(fx.as_slice(), [Effect::SpawnJob { pane, .. }] if *pane == now);
+            assert_eq!(started, !asks, "{fx:?}");
+        }
+    }
+
+    #[test]
+    fn unreadable_drop_dest_stops_the_transfer_with_a_reason() {
+        let mut m = model();
+        let fx = drop_on_folder_row(&mut m, TransferOp::Move);
+        let [Effect::ListDropDest { pane, req }] = fx.as_slice() else {
+            panic!("{fx:?}");
+        };
+        let fx = update_app(
+            &mut m,
+            AppMsg::Drag(DragMsg::DestListed {
+                pane: *pane,
+                req: req.clone(),
+                names: Err("拒否".into()),
+            }),
+        );
+        assert!(fx.is_empty(), "中身が分からないまま始めた: {fx:?}");
+        let status = m.panes[m.focused_pane()].status_msg.as_deref();
+        assert_eq!(status, Some("ドロップ先を確認できません: 拒否"));
+    }
+
     #[test]
     fn external_right_drop_menu_executes_copy_and_move() {
-        use crate::transfer::TransferOp;
         // 再現: エクスプローラからの右ボタンドロップ → チューザー → 転送実行
         let mut m = AppModel::new(std::path::PathBuf::from(r"C:\dest"));
         let pane = m.focused_pane();

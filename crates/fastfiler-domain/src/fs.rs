@@ -156,7 +156,7 @@ pub fn list_dirs(path: String, include_hidden: Option<bool>) -> AppResult<Vec<Fi
             readonly: meta.permissions().readonly(),
         });
     }
-    out.sort_by_cached_key(|a| a.name.to_lowercase());
+    out.sort_by_cached_key(|a| crate::name_order::sort_key(&a.name));
     Ok(out)
 }
 

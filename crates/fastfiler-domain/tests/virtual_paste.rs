@@ -203,7 +203,7 @@ impl IDataObject_Impl for VirtualClipSource_Impl {
 #[ignore = "システムのクリップボードを書き換えるため手動実行 (-- --ignored)"]
 fn virtual_clipboard_paste_end_to_end() {
     unsafe {
-        OleInitialize(None).ok().expect("OleInitialize");
+        OleInitialize(None).expect("OleInitialize");
     }
 
     // 1. 仮想ファイル 3 件 (フォルダ + 中身 + トップレベル) をクリップボードへ

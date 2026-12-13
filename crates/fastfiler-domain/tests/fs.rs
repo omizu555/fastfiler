@@ -59,3 +59,14 @@ fn list_dir_errors_on_missing_path() {
     let r = ff::list_dir(s(&missing));
     assert!(r.is_err());
 }
+
+#[test]
+fn list_dirs_orders_numbers_by_value() {
+    let tmp = tempfile::tempdir().unwrap();
+    for n in ["第10章", "第2章", "v1.10", "v1.9", "B", "a"] {
+        fs::create_dir(tmp.path().join(n)).unwrap();
+    }
+    let dirs = ff::list_dirs(s(tmp.path()), Some(true)).unwrap();
+    let names: Vec<_> = dirs.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(names, ["a", "B", "v1.9", "v1.10", "第2章", "第10章"]);
+}

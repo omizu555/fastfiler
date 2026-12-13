@@ -7,14 +7,16 @@
 // AppHandle/State は持たず、純粋に EventSink へ emit する。
 // 呼び出し元は fastfiler-iced の effects.rs (spawn_job)。
 
+use crate::copy_tree::{self, CopyEvent, Mode, Transfer};
 use crate::error::{AppError, AppResult};
 use crate::events::{self, EventSink};
+use crate::volume::Volumes;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 #[derive(Default)]
@@ -46,22 +48,7 @@ impl JobRegistry {
         job_id: u64,
         items: Vec<JobItem>,
     ) -> AppResult<()> {
-        let scan_paths: Vec<PathBuf> = items.iter().map(|i| PathBuf::from(&i.from)).collect();
-        let totals = scan_totals(&scan_paths);
-        run_job(self, sink, job_id, "copy", totals, |cancel, sink, c| {
-            for it in &items {
-                copy_recursive(
-                    Path::new(&it.from),
-                    Path::new(&it.to),
-                    cancel,
-                    sink,
-                    job_id,
-                    "copy",
-                    c,
-                )?;
-            }
-            Ok(())
-        })
+        self.run_transfer(sink, job_id, &items, Mode::Copy)
     }
 
     pub fn run_move(
@@ -70,40 +57,68 @@ impl JobRegistry {
         job_id: u64,
         items: Vec<JobItem>,
     ) -> AppResult<()> {
-        // 事前スキャンを item ごとに記録し、rename 成功時は再走査せずこの値を
-        // done へ加算する (同一ボリューム move でソースツリーを 2 回フル走査しない)
-        let item_sizes: Vec<(u64, u64)> = items
-            .iter()
-            .map(|i| {
-                let (mut tf, mut tb) = (0u64, 0u64);
-                scan_size(Path::new(&i.from), &mut tf, &mut tb);
-                (tf, tb)
+        self.run_transfer(sink, job_id, &items, Mode::Move)
+    }
+
+    /// 外部 (エクスプローラー) からのドロップによる移動。元は残し、成功したら
+    /// 呼び出し側が消す — ドラッグ直後はエクスプローラーが元を掴んでいて動かせない。
+    pub fn run_external_move(
+        &self,
+        sink: &dyn EventSink,
+        job_id: u64,
+        items: Vec<JobItem>,
+    ) -> AppResult<()> {
+        self.run_transfer(sink, job_id, &items, Mode::MoveKeepingSource)
+    }
+
+    fn run_transfer(
+        &self,
+        sink: &dyn EventSink,
+        job_id: u64,
+        items: &[JobItem],
+        mode: Mode,
+    ) -> AppResult<()> {
+        let copying = mode == Mode::Copy;
+        let kind = if copying { "copy" } else { "move" };
+        // 同じドライブの中の移動は、名前の付け替えだけで済む見込み。中身は数えず
+        // 1 件とみなす (数えている最中のフォルダは名前を変えられない、という事情もある)
+        let mut volumes = Volumes::default();
+        let mut renames = |it: &JobItem| {
+            let from = volumes.of(Path::new(&it.from)).to_path_buf();
+            mode == Mode::Move && from == volumes.of(Path::new(&it.to))
+        };
+        let items: Vec<(&JobItem, bool)> = items.iter().map(|it| (it, !renames(it))).collect();
+        let total = OnceLock::new();
+        run_job(self, sink, job_id, kind, &total, |cancel, sink, c| {
+            c.uncounted = (
+                items.iter().filter(|(_, counted)| !counted).count() as u64,
+                0,
+            );
+            let failed = AtomicBool::new(false);
+            // 件数の多いフォルダでもすぐ動き出せるよう、数えながら写す
+            std::thread::scope(|s| {
+                let counting = Mutex::new(Some(s.spawn(|| {
+                    let stop = || cancel.load(Ordering::SeqCst) || failed.load(Ordering::SeqCst);
+                    let paths = items.iter().filter(|(_, counted)| *counted);
+                    let _ = total.set(scan_all(paths.map(|(it, _)| &it.from), copying, &stop));
+                })));
+                let wait = || {
+                    if let Some(thread) = counting.lock().unwrap().take() {
+                        let _ = thread.join();
+                    }
+                };
+                let mut notify = |ev: CopyEvent| c.on_copy_event(ev, sink, kind, job_id);
+                let mut transfer = Transfer::new(mode, cancel, &mut notify);
+                transfer.before_delete = Some(&wait);
+                let all = items.iter().try_for_each(|(it, counted)| {
+                    transfer.transfer(Path::new(&it.from), Path::new(&it.to), *counted)
+                });
+                // 途中の項目で失敗しても、それより前に選んだ分は書き終える
+                let skipped = transfer.finish();
+                failed.store(all.is_err() || skipped.is_err(), Ordering::SeqCst);
+                all?;
+                check_skipped_links(&skipped?)
             })
-            .collect();
-        let totals = item_sizes
-            .iter()
-            .fold((0u64, 0u64), |acc, s| (acc.0 + s.0, acc.1 + s.1));
-        run_job(self, sink, job_id, "move", totals, |cancel, sink, c| {
-            for (it, &(tf, tb)) in items.iter().zip(&item_sizes) {
-                let src = Path::new(&it.from);
-                let dst = Path::new(&it.to);
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                if fs::rename(src, dst).is_ok() {
-                    c.done_files += tf;
-                    c.done_bytes += tb;
-                    maybe_emit(sink, "move", job_id, c, &it.to, true);
-                    continue;
-                }
-                copy_recursive(src, dst, cancel, sink, job_id, "move", c)?;
-                if src.is_dir() {
-                    fs::remove_dir_all(src)?;
-                } else {
-                    fs::remove_file(src)?;
-                }
-            }
-            Ok(())
         })
     }
 
@@ -128,7 +143,7 @@ impl JobRegistry {
             sink,
             job_id,
             "copy",
-            (total_files, total_bytes),
+            &OnceLock::from((total_files, total_bytes)),
             |cancel, sink, c| {
                 crate::virtual_files::with_ole_clipboard(|data| {
                     for it in &items {
@@ -162,26 +177,34 @@ impl JobRegistry {
         )
     }
 
+    /// ごみ箱を使わずに消す (元には戻せない)。
     pub fn run_delete(
         &self,
         sink: &dyn EventSink,
         job_id: u64,
         paths: Vec<String>,
     ) -> AppResult<()> {
-        let scan_paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-        run_job(
-            self,
-            sink,
-            job_id,
-            "delete",
-            scan_totals(&scan_paths),
-            |cancel, sink, c| {
-                for p in &paths {
-                    delete_recursive(Path::new(p), cancel, sink, job_id, c)?;
+        let total = OnceLock::new();
+        run_job(self, sink, job_id, "delete", &total, |cancel, sink, c| {
+            let stop = || cancel.load(Ordering::SeqCst);
+            let _ = total.set(scan_all(paths.iter(), false, &stop));
+            // 消せない項目があっても残りは続け、最後にまとめて知らせる
+            let mut failed = Vec::new();
+            for p in &paths {
+                match delete_recursive(Path::new(p), cancel, sink, job_id, c) {
+                    Ok(()) => {}
+                    Err(AppError::Canceled) => return Err(AppError::Canceled),
+                    Err(e) => failed.push((p, e)),
                 }
-                Ok(())
-            },
-        )
+            }
+            match failed.first() {
+                None => Ok(()),
+                Some((p, e)) => Err(AppError::Other(format!(
+                    "{} 項目を削除できませんでした: {p}: {e}",
+                    failed.len()
+                ))),
+            }
+        })
     }
 }
 
@@ -226,29 +249,28 @@ pub struct JobDone {
     pub done_bytes: u64,
 }
 
-fn scan_size(path: &Path, total_files: &mut u64, total_bytes: &mut u64) {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.is_dir() {
-            if let Ok(rd) = fs::read_dir(path) {
-                for ent in rd.flatten() {
-                    scan_size(&ent.path(), total_files, total_bytes);
-                }
-            }
-        } else {
-            *total_files += 1;
-            *total_bytes += meta.len();
-        }
-    }
+/// `paths` 全部の (件数, バイト数)。
+fn scan_all<'a>(
+    paths: impl Iterator<Item = &'a String>,
+    follow_top: bool,
+    stop: &dyn Fn() -> bool,
+) -> (u64, u64) {
+    paths.fold((0, 0), |sum, p| {
+        let (files, bytes) = copy_tree::scan(Path::new(p), follow_top, stop);
+        (sum.0 + files, sum.1 + bytes)
+    })
 }
 
 fn emit_progress(sink: &dyn EventSink, p: &JobProgress) {
     events::emit(sink, "fs:job:progress", p);
 }
 
-struct Counters {
-    total_files: u64,
+struct Counters<'a> {
+    /// 全体の (件数, バイト数)。数え終わるまで空。
+    total: &'a OnceLock<(u64, u64)>,
+    /// `total` とは別に加える分 (中身を数えずに 1 件とみなした項目)。
+    uncounted: (u64, u64),
     done_files: u64,
-    total_bytes: u64,
     done_bytes: u64,
     last_emit: Instant,
 }
@@ -265,79 +287,60 @@ fn maybe_emit(
         return;
     }
     c.last_emit = Instant::now();
+    let (total_files, total_bytes) = c.totals();
     emit_progress(
         sink,
         &JobProgress {
             job_id,
             kind: kind.into(),
             phase: "run".into(),
-            total_files: c.total_files,
+            total_files,
             done_files: c.done_files,
-            total_bytes: c.total_bytes,
+            total_bytes,
             done_bytes: c.done_bytes,
             current: current.into(),
         },
     );
 }
 
-fn copy_file_with_progress(
-    src: &Path,
-    dst: &Path,
-    cancel: &AtomicBool,
-    sink: &dyn EventSink,
-    job_id: u64,
-    kind: &str,
-    c: &mut Counters,
-) -> AppResult<()> {
-    use std::io::{Read, Write};
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
+impl Counters<'_> {
+    /// 全体の (件数, バイト数)。まだ数えている間は 0。
+    fn totals(&self) -> (u64, u64) {
+        self.total
+            .get()
+            .map_or((0, 0), |t| (t.0 + self.uncounted.0, t.1 + self.uncounted.1))
     }
-    let mut sf = fs::File::open(src)?;
-    let mut df = fs::File::create(dst)?;
-    let mut buf = vec![0u8; 256 * 1024];
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            return Err(AppError::Canceled);
+
+    /// copy_tree の通知をカウンタと進捗イベントへ反映する。
+    fn on_copy_event(&mut self, ev: CopyEvent, sink: &dyn EventSink, kind: &str, job_id: u64) {
+        match ev {
+            CopyEvent::Bytes(n, path) => {
+                self.done_bytes += n;
+                maybe_emit(sink, kind, job_id, self, &path.display().to_string(), false);
+            }
+            CopyEvent::FileDone => self.done_files += 1,
+            CopyEvent::Renamed(path) => {
+                self.done_files += 1;
+                maybe_emit(sink, kind, job_id, self, &path.display().to_string(), false);
+            }
+            CopyEvent::Counted((files, bytes)) => {
+                self.uncounted.0 = self.uncounted.0 + files - 1;
+                self.uncounted.1 += bytes;
+            }
         }
-        let n = sf.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        df.write_all(&buf[..n])?;
-        c.done_bytes += n as u64;
-        maybe_emit(sink, kind, job_id, c, &src.display().to_string(), false);
     }
-    df.flush()?;
-    c.done_files += 1;
-    Ok(())
 }
 
-fn copy_recursive(
-    src: &Path,
-    dst: &Path,
-    cancel: &AtomicBool,
-    sink: &dyn EventSink,
-    job_id: u64,
-    kind: &str,
-    c: &mut Counters,
-) -> AppResult<()> {
-    if cancel.load(Ordering::SeqCst) {
-        return Err(AppError::Canceled);
+/// 作り直せなかったリンクがあれば、残りが終わった後にまとめて知らせる。
+fn check_skipped_links(skipped: &[PathBuf]) -> AppResult<()> {
+    match skipped.first() {
+        None => Ok(()),
+        Some(first) => Err(AppError::NotSupported(format!(
+            "リンク {} 件は宛先に作れませんでした (他はコピー済み): {}",
+            skipped.len(),
+            first.display()
+        ))),
     }
-    let meta = fs::symlink_metadata(src)?;
-    if meta.is_dir() {
-        fs::create_dir_all(dst)?;
-        for ent in fs::read_dir(src)? {
-            let ent = ent?;
-            let from = ent.path();
-            let to = dst.join(ent.file_name());
-            copy_recursive(&from, &to, cancel, sink, job_id, kind, c)?;
-        }
-    } else {
-        copy_file_with_progress(src, dst, cancel, sink, job_id, kind, c)?;
-    }
-    Ok(())
 }
 
 fn delete_recursive(
@@ -356,32 +359,14 @@ fn delete_recursive(
             let ent = ent?;
             delete_recursive(&ent.path(), cancel, sink, job_id, c)?;
         }
-        fs::remove_dir(path)?;
-    } else {
-        let sz = meta.len();
-        fs::remove_file(path)?;
-        c.done_bytes += sz;
-        c.done_files += 1;
-        maybe_emit(
-            sink,
-            "delete",
-            job_id,
-            c,
-            &path.display().to_string(),
-            false,
-        );
+        return copy_tree::remove_entry(path);
     }
+    copy_tree::remove_entry(path)?;
+    c.done_bytes += meta.len();
+    c.done_files += 1;
+    let current = path.display().to_string();
+    maybe_emit(sink, "delete", job_id, c, &current, false);
     Ok(())
-}
-
-/// 事前スキャンの合計 (files, bytes)。
-fn scan_totals(paths: &[PathBuf]) -> (u64, u64) {
-    let mut total_files = 0u64;
-    let mut total_bytes = 0u64;
-    for p in paths {
-        scan_size(p, &mut total_files, &mut total_bytes);
-    }
-    (total_files, total_bytes)
 }
 
 fn run_job<F>(
@@ -389,7 +374,7 @@ fn run_job<F>(
     sink: &dyn EventSink,
     job_id: u64,
     kind: &str,
-    (total_files, total_bytes): (u64, u64),
+    total: &OnceLock<(u64, u64)>,
     body: F,
 ) -> AppResult<()>
 where
@@ -397,12 +382,13 @@ where
 {
     let cancel = reg.register(job_id);
     let mut c = Counters {
-        total_files,
+        total,
+        uncounted: (0, 0),
         done_files: 0,
-        total_bytes,
         done_bytes: 0,
         last_emit: Instant::now(),
     };
+    let (total_files, total_bytes) = c.totals();
     emit_progress(
         sink,
         &JobProgress {
@@ -422,6 +408,7 @@ where
     let canceled = cancel.load(Ordering::SeqCst);
     reg.unregister(job_id);
 
+    let (total_files, total_bytes) = c.totals();
     let (ok, err) = match &result {
         Ok(_) => (true, None),
         Err(e) => (false, Some(e.to_string())),
@@ -435,9 +422,9 @@ where
             ok,
             canceled,
             error: err,
-            total_files: c.total_files,
+            total_files,
             done_files: c.done_files,
-            total_bytes: c.total_bytes,
+            total_bytes,
             done_bytes: c.done_bytes,
         },
     );

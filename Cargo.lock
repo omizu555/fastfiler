@@ -964,6 +964,7 @@ dependencies = [
  "iced_test",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

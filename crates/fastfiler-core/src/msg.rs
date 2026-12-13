@@ -18,6 +18,11 @@ pub enum PaneMsg {
         generation: u64,
         error: String,
     },
+    /// path のあるドライブの空き容量 (一覧の読み込みと並行して取り、別に届く)。
+    DiskFree {
+        path: std::path::PathBuf,
+        bytes: u64,
+    },
     RowPressed {
         ix: usize,
         ctrl: bool,
@@ -46,6 +51,12 @@ pub enum PaneMsg {
         height: f32,
     },
     Nav(NavKey, bool),
+    /// 文字キー: 打った文字で始まる行へカーソルを移す。続けて打つと絞り込む。
+    /// at_ms は打鍵時刻 (GUI 層の単調時計 — core は時計を読まない)。
+    TypeAhead {
+        text: String,
+        at_ms: u64,
+    },
     SelectAll,
     ClearSelection,
     /// 一覧の空白部分をクリック (選択解除)。
@@ -93,6 +104,8 @@ pub enum PaneMsg {
     Conflict(crate::transfer::ConflictChoice),
     /// Delete (選択をごみ箱へ)。
     RequestDelete,
+    /// 完全に削除する確認 (`Overlay::DeleteForever`) で「完全に削除」を選んだ。
+    ConfirmDeleteForever,
     /// Ctrl+Z。
     Undo,
     /// フッタへの一時メッセージ (操作結果の通知)。

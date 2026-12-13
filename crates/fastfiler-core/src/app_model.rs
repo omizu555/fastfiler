@@ -4,13 +4,14 @@
 //! 所有が 1 か所なのでリーク経路が存在しない。`PANES_ALIVE` で実測検証する
 //! (ADR 0012 の教訓 — B-3)。
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use slotmap::SlotMap;
 
 use crate::bsp::{PaneNode, SplitDir};
-use crate::model::{PaneId, PaneState};
+use crate::model::{Overlay, PaneId, PaneState};
 use crate::tree::TreeState;
 
 /// 生存ペイン数の計装 (GPUI 版 PANES_ALIVE の踏襲)。
@@ -62,6 +63,9 @@ pub struct AppModel {
     pub tree: TreeState,
     /// 内部 D&D の状態機械 (計画書 §5.2。§10-7: グローバル static の代替)。
     pub drag: Option<DragState>,
+    /// 後から届いた確認ダイアログ (届いた順)。ほかのダイアログや入力欄が
+    /// 開いている間はここに残り、閉じてから 1 つずつ表示する。
+    pub waiting_dialogs: VecDeque<(PaneId, Overlay)>,
 }
 
 impl AppModel {
@@ -75,6 +79,7 @@ impl AppModel {
             next_split_id: 0,
             tree: TreeState::default(),
             drag: None,
+            waiting_dialogs: VecDeque::new(),
         };
         m.add_tab(start);
         m
