@@ -2007,8 +2007,11 @@ fn delete_forever_card(paths: &[PathBuf]) -> Element<'_, Msg> {
     dialog_card(
         "完全に削除しますか?".to_string(),
         column![
-            text(what).size(13),
-            text(format!("場所: {folder}")).size(12),
+            // 空白の無い長い名前や場所が、枠からはみ出さないようにする
+            text(what).size(13).wrapping(text::Wrapping::WordOrGlyph),
+            text(format!("場所: {folder}"))
+                .size(12)
+                .wrapping(text::Wrapping::WordOrGlyph),
             text("ごみ箱が使えない場所 (ネットワークや USB メモリなど) にあるため、削除すると元に戻せません。")
                 .size(13),
             row![
