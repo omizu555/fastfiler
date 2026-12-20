@@ -215,13 +215,63 @@ pub fn global_keys() -> Option<Keys> {
 }
 
 fn global_keys_in(map: &HashMap<Combo, HotAction>) -> Option<Keys> {
+    search_keys_in(map).filter(|k| k.ctrl || k.alt)
+}
+
+/// 検索の窓のキー。使わない指定 (`none`) なら None。
+fn search_keys_in(map: &HashMap<Combo, HotAction>) -> Option<Keys> {
     let (c, _) = map.iter().find(|(_, a)| **a == HotAction::SearchWindow)?;
-    (c.ctrl || c.alt).then(|| Keys {
+    (c.key != "none").then(|| Keys {
         ctrl: c.ctrl,
         shift: c.shift,
         alt: c.alt,
         key: c.key.clone(),
     })
+}
+
+/// 設定画面に出す、検索の窓のキーと効く範囲。`registered` はほかのアプリの使用中も
+/// 効くように登録できたか。
+pub fn search_window_label(registered: bool) -> String {
+    let keys = MAP.read().ok().and_then(|map| search_keys_in(&map));
+    describe(keys, registered)
+}
+
+fn describe(keys: Option<Keys>, registered: bool) -> String {
+    match keys {
+        Some(keys) if registered => format!("{keys} (ほかのアプリの使用中も効く)"),
+        Some(keys) => format!("{keys} (FastFiler の使用中だけ効く)"),
+        None => "なし".into(),
+    }
+}
+
+/// 設定ファイルに無い操作を書き足す。後から増えた操作も、ファイルを見れば変えられる。
+pub fn add_missing_actions() {
+    let Some(path) = config_path() else { return };
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    if let Some(text) = with_missing(&text) {
+        let _ = fastfiler_core::persist::write_atomic(&path, &text);
+    }
+}
+
+/// 足りない操作を末尾に足した設定ファイルの中身。足りているときと、読めないときは None。
+fn with_missing(text: &str) -> Option<String> {
+    let raw: HashMap<String, String> = serde_json::from_str(text).ok()?;
+    let used: Vec<Combo> = raw.values().filter_map(|s| parse_combo(s)).collect();
+    let missing = ACTIONS.iter().filter(|(name, ..)| !raw.contains_key(*name));
+    let lines: Vec<String> = missing
+        .map(|(name, _, default)| {
+            // 既定のキーを別の操作に使っているなら、奪わない
+            let taken = parse_combo(default).is_some_and(|c| used.contains(&c));
+            format!("  \"{name}\": \"{}\"", if taken { "none" } else { default })
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    // 利用者が書いた部分は、並びも空行もそのまま残す
+    let body = text.trim_end().strip_suffix('}')?.trim_end();
+    let comma = if raw.is_empty() { "" } else { "," };
+    Some(format!("{body}{comma}\n{}\n}}\n", lines.join(",\n")))
 }
 
 /// hotkeys.json を再読込する。
@@ -307,6 +357,50 @@ mod tests {
         let map = build(&[("search-window", "ctrl+shift"), ("copy", "ctrl+insert")]);
         assert_eq!(map[&taken], HotAction::SearchWindow, "読めない指定は既定値");
         assert_eq!(map.len(), ACTIONS.len());
+    }
+
+    /// 前からある設定ファイルにも、後から増えた操作が載る。
+    #[test]
+    fn missing_actions_are_added_without_changing_the_rest() {
+        let parse = |s: &str| serde_json::from_str::<HashMap<String, String>>(s).unwrap();
+        let old =
+            "{\n  \"search\": \"ctrl+k\",\n  \"_help\": \"説明\",\n  \"copy\": \"Ctrl+Alt+F\"\n}\n";
+        let new = with_missing(old).unwrap();
+        let kept = old.trim_end().trim_end_matches('}').trim_end();
+        assert!(new.starts_with(kept), "書いてある行は、並びもそのまま");
+        let items = parse(&new);
+        assert_eq!(items.len(), ACTIONS.len() + 1);
+        assert_eq!(items["rename"], "f2");
+        assert_eq!(items["search-window"], "none", "使用中のキーは奪わない");
+        assert_eq!(
+            build_map(&items)[&parse_combo("ctrl+alt+f").unwrap()],
+            HotAction::Copy
+        );
+
+        assert_eq!(parse(&with_missing("{}").unwrap()).len(), ACTIONS.len());
+        assert!(with_missing(&new).is_none(), "足りていれば書かない");
+        assert!(
+            with_missing("{ \"copy\": ").is_none(),
+            "読めないなら触らない"
+        );
+    }
+
+    #[test]
+    fn settings_show_where_the_search_window_key_works() {
+        let label = |combo, registered| {
+            let map = HashMap::from([(parse_combo(combo).unwrap(), HotAction::SearchWindow)]);
+            describe(search_keys_in(&map), registered)
+        };
+        assert_eq!(
+            label("ctrl+alt+f", true),
+            "Ctrl+Alt+F (ほかのアプリの使用中も効く)"
+        );
+        assert_eq!(
+            label("ctrl+alt+f", false),
+            "Ctrl+Alt+F (FastFiler の使用中だけ効く)"
+        );
+        assert_eq!(label("none", false), "なし");
+        assert_eq!(describe(search_keys_in(&HashMap::new()), false), "なし");
     }
 
     #[test]

@@ -21,8 +21,12 @@ pub struct SessionData {
     pub tree_width: f32,
     #[serde(default = "default_tab_width")]
     pub tab_width: f32,
-    /// ウィンドウの位置とサイズ [x, y, w, h]。最大化中は restore 時の値。
+    /// ウィンドウの外枠 [左, 上, 幅, 高さ] (画面のピクセル)。最大化中や最小化中は、
+    /// その前の値。
     #[serde(default)]
+    pub bounds: Option<[i32; 4]>,
+    /// 0.2.8 までの位置とサイズ (画面の拡大率で割った値)。`bounds` が無いときに読むだけ。
+    #[serde(default, skip_serializing)]
     pub window: Option<[f32; 4]>,
     #[serde(default)]
     pub maximized: bool,
@@ -80,13 +84,14 @@ pub enum DirData {
 }
 
 /// AppModel → セッションデータ (保存用スナップショット)。
-pub fn snapshot(m: &AppModel, window: Option<[f32; 4]>, maximized: bool) -> SessionData {
+pub fn snapshot(m: &AppModel, bounds: Option<[i32; 4]>, maximized: bool) -> SessionData {
     SessionData {
         active: m.active,
         show_tree: m.tree.visible,
         tree_width: m.tree.width,
         tab_width: m.tab_width,
-        window,
+        bounds,
+        window: None,
         maximized,
         unc_shares: m.tree.unc_shares.clone(),
         theme: None,
@@ -268,7 +273,7 @@ mod tests {
         m.tab_width = 320.0;
         m.active = 1;
 
-        let data = snapshot(&m, Some([10.0, 20.0, 800.0, 600.0]), true);
+        let data = snapshot(&m, Some([10, 20, 800, 600]), true);
         let json = serde_json::to_string(&data).unwrap();
         let parsed: SessionData = serde_json::from_str(&json).unwrap();
         let (r, panes) = restore(&parsed, PathBuf::from("C:\\fallback"));
@@ -303,6 +308,7 @@ mod tests {
             show_tree: true,
             tree_width: 220.0,
             tab_width: 200.0,
+            bounds: None,
             window: None,
             maximized: false,
             unc_shares: vec![],

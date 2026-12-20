@@ -34,19 +34,67 @@ pub fn screen_to_client(hwnd: isize, x: i32, y: i32) -> Option<(i32, i32)> {
     ok.as_bool().then_some((pt.x, pt.y))
 }
 
-/// 最大化も最小化もしていないか (位置と大きさを覚えてよいか)。
-pub fn is_normal_size(hwnd: isize) -> bool {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed};
-    let hwnd = HWND(hwnd as *mut _);
-    unsafe { !IsIconic(hwnd).as_bool() && !IsZoomed(hwnd).as_bool() }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowState {
+    /// 最大化も最小化もしていない。外枠の [左, 上, 幅, 高さ] (画面のピクセル)。
+    Normal([i32; 4]),
+    Maximized,
+    /// 位置は画面の外、大きさは 0 になっている。
+    Minimized {
+        /// 元に戻すと最大化になる。
+        maximized: bool,
+    },
 }
 
-/// ウィンドウがどれかの画面に重なっているか (外したモニタの位置を覚えていると、
-/// 見えない所に開いてしまう)。
-pub fn is_on_screen(hwnd: isize) -> bool {
+pub fn window_state(hwnd: isize) -> Option<WindowState> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, GetWindowRect, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, WINDOWPLACEMENT,
+        WPF_RESTORETOMAXIMIZED,
+    };
+    let hwnd = HWND(hwnd as *mut _);
+    let mut place = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(hwnd, &mut place) }.ok()?;
+    if place.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
+        return Some(WindowState::Maximized);
+    }
+    if place.showCmd == SW_SHOWMINIMIZED.0 as u32 {
+        let maximized = place.flags.contains(WPF_RESTORETOMAXIMIZED);
+        return Some(WindowState::Minimized { maximized });
+    }
+    let mut r = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    Some(WindowState::Normal([
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+    ]))
+}
+
+/// 窓を、覚えていた位置と大きさ (`WindowState::Normal` の値) に置く。どの画面にも
+/// 重ならないとき (モニタを外したなど) は、メインの画面の左上へ出す。
+pub fn place_window(hwnd: isize, bounds: Option<[i32; 4]>) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
-    let monitor = unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONULL) };
-    !monitor.is_invalid()
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+    };
+    let hwnd = HWND(hwnd as *mut _);
+    let keep = SWP_NOZORDER | SWP_NOACTIVATE;
+    // 失敗しても、作ったときの位置で開くだけなので続ける
+    unsafe {
+        if let Some([x, y, w, h]) = bounds {
+            // 拡大率の違う画面へ移ると、大きさもその分だけ変わる。移ってからもう一度合わせる
+            for _ in 0..2 {
+                let _ = SetWindowPos(hwnd, None, x, y, w, h, keep);
+            }
+        }
+        if MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL).is_invalid() {
+            let _ = SetWindowPos(hwnd, None, 100, 100, 0, 0, keep | SWP_NOSIZE);
+        }
+    }
 }

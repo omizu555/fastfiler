@@ -42,6 +42,14 @@ pub struct Entry {
     pub kind_text: Box<str>,
 }
 
+/// 名前より後に分かる情報。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Details {
+    pub size: u64,
+    /// unix 秒 (0 以下 = 不明)。
+    pub modified: i64,
+}
+
 impl Entry {
     pub fn new(
         name: String,
@@ -73,6 +81,26 @@ impl Entry {
             size_text,
             modified_text,
             kind_text,
+        }
+    }
+
+    /// 検索で見つかった項目。サイズと日時は、`fill` するまで空のまま見せる。
+    pub fn found(name: String, is_dir: bool) -> Self {
+        let ext = (!is_dir)
+            .then(|| name.rsplit_once('.').map(|(_, e)| e.to_string()))
+            .flatten();
+        Self {
+            size_text: "".into(),
+            ..Self::new(name, is_dir, 0, 0, ext, false)
+        }
+    }
+
+    pub fn fill(&mut self, details: &Details) {
+        self.modified = details.modified;
+        self.modified_text = format::format_modified(details.modified).into();
+        if !self.is_dir {
+            self.size = details.size;
+            self.size_text = format::human_size(details.size).into();
         }
     }
 

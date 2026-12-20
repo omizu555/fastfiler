@@ -5,8 +5,11 @@
 //! - "fs-change"      → watcher.rs `FsChange { path, kind }`
 //! - "fs:job:progress" → file_jobs.rs `JobProgress`
 //! - "fs:job:done"     → file_jobs.rs `JobDone`
+//! - "search-hits" / "search-done" / "search-details" → search.rs
 
 use serde_json::Value;
+
+use crate::model::Details;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DomainEvent {
@@ -32,6 +35,13 @@ pub enum DomainEvent {
     },
     /// 検索で見つかった項目 (何回かに分けて届く)。
     SearchHits { job_id: u64, hits: Vec<SearchHit> },
+    /// 届いた項目の `start` 番目からのサイズと日時 (無くなっていた項目は None)。
+    /// 完了のあとにも届く。
+    SearchDetails {
+        job_id: u64,
+        start: usize,
+        details: Vec<Option<Details>>,
+    },
     SearchDone {
         job_id: u64,
         /// 条件に合う件数 (届いた件数より多いことがある)。
@@ -51,6 +61,8 @@ pub struct SearchHit {
     pub path: String,
     pub name: String,
     pub is_dir: bool,
+    /// まだ調べていなければ None (あとから `SearchDetails` で届く)。
+    pub details: Option<Details>,
 }
 
 pub fn parse(event: &str, payload: &Value) -> DomainEvent {
@@ -93,7 +105,19 @@ pub fn parse(event: &str, payload: &Value) -> DomainEvent {
                     path: h["path"].as_str().unwrap_or_default().to_string(),
                     name: h["name"].as_str().unwrap_or_default().to_string(),
                     is_dir: h["is_dir"].as_bool().unwrap_or(false),
+                    details: details(&h["details"]),
                 })
+                .collect(),
+        },
+        "search-details" => DomainEvent::SearchDetails {
+            job_id: u("job_id"),
+            start: u("start") as usize,
+            details: payload
+                .get("details")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(details)
                 .collect(),
         },
         "search-done" => DomainEvent::SearchDone {
@@ -112,6 +136,13 @@ pub fn parse(event: &str, payload: &Value) -> DomainEvent {
     }
 }
 
+fn details(value: &Value) -> Option<Details> {
+    Some(Details {
+        size: value["size"].as_u64()?,
+        modified: value["modified"].as_i64()?,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,7 +150,12 @@ mod tests {
 
     #[test]
     fn parses_search_results() {
-        let hit = json!({"path": "C:\\a\\b", "name": "b", "is_dir": true});
+        let known = json!({"size": 7, "modified": 1_700_000_000});
+        let details = Some(Details {
+            size: 7,
+            modified: 1_700_000_000,
+        });
+        let hit = json!({"path": "C:\\a\\b", "name": "b", "is_dir": true, "details": known});
         assert_eq!(
             parse("search-hits", &json!({"job_id": 3, "hits": [hit]})),
             DomainEvent::SearchHits {
@@ -128,7 +164,17 @@ mod tests {
                     path: "C:\\a\\b".into(),
                     name: "b".into(),
                     is_dir: true,
+                    details: details.clone(),
                 }],
+            }
+        );
+        let more = json!({"job_id": 3, "start": 100, "details": [null, known]});
+        assert_eq!(
+            parse("search-details", &more),
+            DomainEvent::SearchDetails {
+                job_id: 3,
+                start: 100,
+                details: vec![None, details],
             }
         );
         let done = json!({"job_id": 3, "total": 9, "more": true, "canceled": false, "note": "x"});

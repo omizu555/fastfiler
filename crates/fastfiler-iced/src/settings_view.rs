@@ -33,11 +33,12 @@ pub enum SettingsMsg {
 
 /// 設定画面の view。テーマ名一覧は毎回 theme::theme_names() から取る。
 /// `fonts` はインストール済みフォントファミリー一覧 (App が設定画面を開くときに一度だけ
-/// 列挙してキャッシュ)。
+/// 列挙してキャッシュ)。`search_keys` は検索の窓のキーと効く範囲。
 pub fn view<'a>(
     settings: &'a AppSettings,
     fonts: &[String],
     font_filter: &'a str,
+    search_keys: String,
 ) -> Element<'a, SettingsMsg> {
     let themes = crate::theme::theme_names();
     let current_theme = settings
@@ -168,7 +169,7 @@ pub fn view<'a>(
         button(text("再読み込み").size(12))
             .padding([4, 10])
             .on_press(SettingsMsg::ReloadHotkeys),
-        text("hotkeys.json (旧ファイルから自動移行)").size(11),
+        text(format!("検索の窓: {search_keys}")).size(12),
     ]
     .spacing(10)
     .align_y(iced::Alignment::Center);
@@ -195,7 +196,6 @@ pub fn view<'a>(
         theme_row,
         section("フォント (一覧の行高が追従)"),
         font_row,
-        section("検索"),
         section("タブバー"),
         tabs_row,
         section("レンダラ (再起動後に反映)"),

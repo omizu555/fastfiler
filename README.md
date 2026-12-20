@@ -65,7 +65,12 @@ cargo build -p fastfiler-iced --release
 ```
 
 開発時は `cargo run -p fastfiler-iced`。
-テストは `cargo test` (core の状態遷移 77 本 + UI 操作シミュレーション 5 本)。
+テストは `cargo test`。窓の位置の復元や検索の窓は、本物の窓を出して確かめる (使用中の
+FastFiler や設定には触れない。1 分ほど窓が出たり消えたりする):
+
+```powershell
+cargo test -p fastfiler-iced --test real_window -- --ignored --test-threads=1
+```
 
 ## 主な操作
 

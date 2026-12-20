@@ -5,24 +5,23 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
-use fastfiler_core::search_window::{
-    Details, Found, Hit, SearchEffect, SearchMsg, SearchWindow, MAX_HITS,
-};
+use fastfiler_core::search_window::{Found, Hit, SearchEffect, SearchMsg, SearchWindow, MAX_HITS};
 use fastfiler_core::update_app::AppMsg;
-use fastfiler_core::{Effect, NavKey, PaneMsg};
+use fastfiler_core::{Details, Effect, NavKey, PaneMsg};
 use fastfiler_domain::ledger::{self, Unusable};
 use fastfiler_domain::name_order;
 use fastfiler_domain::query::Query;
 use fastfiler_win::global_hotkey::GlobalHotkey;
-use fastfiler_win::window_interop;
+use fastfiler_win::window_interop::WindowState;
 use iced::advanced::widget::operation::{Focusable, Operation};
 use iced::advanced::widget::Id;
 use iced::keyboard::{self, key::Named, Key};
 use iced::widget::{column, container, operation, stack, text, text_input};
-use iced::{window, Element, Length, Point, Rectangle, Size, Task};
+use iced::{window, Element, Length, Rectangle, Size, Task};
 
+use super::placement::{no_file_drop, place_window, window_state};
 use super::{App, Msg, SEARCH_HINT};
 use crate::effects::{self, ChannelSink, IconBytes};
 use crate::widgets::context_menu::{ContextMenu, MenuEvent};
@@ -38,8 +37,6 @@ pub(super) struct Open {
     pub id: window::Id,
     pub state: SearchWindow,
     pub shake: super::Shake,
-    pos: Option<Point>,
-    size: Size,
     cancel: Arc<AtomicBool>,
 }
 
@@ -54,14 +51,8 @@ pub enum Event {
     Search(SearchMsg),
     /// 窓ができた (まだ見えない)。
     Opened,
-    /// 覚えていた位置が、今ある画面の中だったか。
-    Placed {
-        on_screen: bool,
-    },
-    /// 位置か大きさが変わった。`normal` は最大化も最小化もしていないか。
-    Moved {
-        normal: bool,
-    },
+    /// 位置か大きさが変わった。
+    Moved(Option<WindowState>),
     Icons(IconBytes),
     /// 開く前の確認が済んだ。
     Checked(Target, Result<(), String>),
@@ -100,15 +91,6 @@ fn focus_input() -> Task<Msg> {
     iced::advanced::widget::operate(FocusInput)
 }
 
-/// 窓のハンドルで調べる。
-fn ask_window(id: window::Id, ask: fn(isize) -> bool) -> Task<bool> {
-    window::run(id, move |w| {
-        let handle = w.window_handle().ok().map(|h| h.as_raw());
-        let hwnd = handle.and_then(window_interop::hwnd_from_raw);
-        hwnd.map_or(true, ask)
-    })
-}
-
 /// 隠れていても最小化していても、手前に出す。
 fn bring_to_front(id: window::Id) -> Task<Msg> {
     window::minimize(id, false).chain(window::gain_focus(id))
@@ -122,17 +104,13 @@ impl App {
                 .chain(focus_input())
                 .chain(operation::select_all(input_id()));
         }
-        let (pos, size) = match self.search_layout.window {
-            Some([x, y, w, h]) => (Some(Point::new(x, y)), Size::new(w, h)),
-            None => (None, Size::new(1000.0, 640.0)),
-        };
         let (id, open) = window::open(window::Settings {
-            size,
+            size: Size::new(1000.0, 640.0),
             min_size: Some(Size::new(360.0, 200.0)),
-            position: pos.map_or(window::Position::Centered, window::Position::Specific),
+            position: window::Position::Centered,
             // 描き終わる前の黒い窓を見せない (本体と同じ)
             visible: false,
-            platform_specific: super::no_file_drop(),
+            platform_specific: no_file_drop(),
             ..Default::default()
         });
         let cols = self.search_layout.cols;
@@ -140,8 +118,6 @@ impl App {
             id,
             state: SearchWindow::new(cols, self.settings.row_h()),
             shake: Default::default(),
-            pos,
-            size,
             cancel: Arc::default(),
         });
         open.map(|id| Msg::SearchWindow(id, Event::Opened))
@@ -169,32 +145,23 @@ impl App {
     }
 
     pub(super) fn on_search_event(&mut self, id: window::Id, event: Event) -> Task<Msg> {
-        let Some(open) = self.search_window.as_mut().filter(|w| w.id == id) else {
+        if !self.search_window.as_ref().is_some_and(|w| w.id == id) {
             return Task::none(); // 閉じた窓への遅れた返事
-        };
+        }
         match event {
             Event::Search(msg) => return self.update_search(msg),
             Event::Opened => {
-                return ask_window(id, window_interop::is_on_screen)
-                    .map(move |on_screen| Msg::SearchWindow(id, Event::Placed { on_screen }));
-            }
-            Event::Placed { on_screen } => {
-                let back = if on_screen {
-                    Task::none()
-                } else {
-                    window::move_to(id, Point::new(100.0, 100.0)) // メインの画面の左上
-                };
+                let place = place_window(id, self.search_layout.bounds);
                 let show = window::set_mode(id, window::Mode::Windowed);
                 let focus = Task::batch([bring_to_front(id), focus_input()]);
-                return back.chain(show).chain(focus);
+                return place.chain(show).chain(focus);
             }
-            Event::Moved { normal } => {
-                if let (true, Some(p)) = (normal, open.pos) {
-                    let Size { width, height } = open.size;
-                    self.search_layout.window = Some([p.x, p.y, width, height]);
-                    return self.schedule_save();
-                }
+            // 最大化や最小化の間は、その前の位置を残す
+            Event::Moved(Some(WindowState::Normal(bounds))) => {
+                self.search_layout.bounds = Some(bounds);
+                return self.schedule_save();
             }
+            Event::Moved(_) => {}
             Event::Icons(icons) => self.add_icons(icons),
             Event::Checked(target, result) => {
                 let note = SearchMsg::Note(result.clone().err());
@@ -211,26 +178,21 @@ impl App {
 
     /// 検索の窓に届いた OS のイベント。
     pub(super) fn on_search_os_event(&mut self, event: window::Event) -> Task<Msg> {
-        let Some(open) = &mut self.search_window else {
+        let Some(open) = &self.search_window else {
             return Task::none();
         };
         let id = open.id;
         match event {
             window::Event::Closed => {
                 self.search_window = None;
-                return Task::none();
+                Task::none()
             }
-            window::Event::Focused => return focus_input(), // 戻ってきたらすぐ打てる
-            window::Event::Opened { position, size } => {
-                (open.pos, open.size) = (position, size);
-                return Task::none();
+            window::Event::Focused => focus_input(), // 戻ってきたらすぐ打てる
+            window::Event::Moved(_) | window::Event::Resized(_) => {
+                window_state(id).map(move |state| Msg::SearchWindow(id, Event::Moved(state)))
             }
-            window::Event::Moved(p) => open.pos = Some(p),
-            window::Event::Resized(size) => open.size = size,
-            _ => return Task::none(),
+            _ => Task::none(),
         }
-        ask_window(id, window_interop::is_normal_size)
-            .map(move |normal| Msg::SearchWindow(id, Event::Moved { normal }))
     }
 
     /// 検索の窓でマウスのボタンを離した。入力欄の外を押すとフォーカスが外れるので戻す。
@@ -349,7 +311,7 @@ impl App {
         }
     }
 
-    /// 見つかった項目を開く。フォルダは本体の窓で開いて、手前に出す。
+    /// 見つかった項目を開く。フォルダは本体の窓の新しいタブで開いて、手前に出す。
     fn open_target(&mut self, target: Target) -> Task<Msg> {
         let (folder, select) = match target {
             Target::Folder(path) => (path, None),
@@ -455,12 +417,10 @@ fn load_icons(id: window::Id, wanted: HashSet<String>) -> Task<Msg> {
 }
 
 fn details(path: &Path) -> Option<Details> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    let modified = meta.modified().ok()?;
-    let secs = modified.duration_since(SystemTime::UNIX_EPOCH);
+    let found = fastfiler_domain::fs::details(path)?;
     Some(Details {
-        size: meta.len(),
-        modified: secs.map_or(0, |d| d.as_secs() as i64),
+        size: found.size,
+        modified: found.modified,
     })
 }
 
@@ -499,6 +459,7 @@ mod tests {
     use super::*;
     use crate::widgets::file_list::HEADER_H;
     use fastfiler_core::model::Column;
+    use iced::Point;
     use iced_test::simulator;
 
     fn boot(start: &Path) -> App {
@@ -724,7 +685,12 @@ mod tests {
         app.show_settings = true;
         let target = Target::Reveal(sub.join("a1"));
         let _ = update(&mut app, checked(target, exists(&sub)));
-        let p = &app.model.panes[pane];
+        assert_eq!(
+            app.model.panes[pane].cur_path,
+            tmp.path(),
+            "新しいタブで開く"
+        );
+        let p = &app.model.panes[app.model.focused_pane()];
         assert_eq!(p.cur_path, sub);
         assert_eq!(p.pending_cursor_name.as_deref(), Some("a1"));
         assert!(!app.show_settings, "設定画面の裏では見えない");
@@ -737,26 +703,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mut app = boot(tmp.path());
         let id = with_results(&mut app, tmp.path(), &["a1"]);
-        let settle = |app: &mut App, event, normal| {
-            let _ = update(app, Msg::Window(id, event));
-            let _ = update(app, Msg::SearchWindow(id, Event::Moved { normal }));
-            app.search_layout.window
+        let mut moved = |state| {
+            let _ = update(&mut app, Msg::SearchWindow(id, Event::Moved(Some(state))));
+            app.search_layout.bounds
         };
-        // 開いたときの位置は、動かさなければ Moved では届かない
-        let opened = window::Event::Opened {
-            position: Some(Point::new(5.0, 6.0)),
-            size: Size::new(1000.0, 640.0),
-        };
-        let _ = update(&mut app, Msg::Window(id, opened));
-        assert_eq!(app.search_layout.window, None, "開いただけでは覚えない");
-        let resized = window::Event::Resized(Size::new(800.0, 500.0));
-        let kept = Some([5.0, 6.0, 800.0, 500.0]);
-        assert_eq!(settle(&mut app, resized, true), kept);
-        // 最大化か最小化 (拡大率 150% では -21333 が届く)
-        let moved = |x| window::Event::Moved(Point::new(x, 20.0));
-        assert_eq!(settle(&mut app, moved(-21_333.0), false), kept);
-        let kept = Some([10.0, 20.0, 800.0, 500.0]);
-        assert_eq!(settle(&mut app, moved(10.0), true), kept);
+        let bounds = [5, 6, 800, 500];
+        assert_eq!(moved(WindowState::Normal(bounds)), Some(bounds));
+        assert_eq!(moved(WindowState::Maximized), Some(bounds));
+        let minimized = WindowState::Minimized { maximized: false };
+        assert_eq!(moved(minimized), Some(bounds));
 
         let (col, width) = (Column::Folder, 500.0);
         let resize = Event::Search(SearchMsg::ColResized { col, width });

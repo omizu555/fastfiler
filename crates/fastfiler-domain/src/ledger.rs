@@ -163,7 +163,11 @@ pub fn now() -> i64 {
 
 pub fn default_path() -> Option<PathBuf> {
     let dir = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(dir).join("FileDaicho").join("ledger.db"))
+    Some(path_in(Path::new(&dir)))
+}
+
+fn path_in(local_app_data: &Path) -> PathBuf {
+    local_app_data.join("FileDaicho").join("ledger.db")
 }
 
 /// 台帳を検索する。`scope` があればそのフォルダの下だけを探し、その場所が今の中身を
@@ -453,13 +457,15 @@ fn scan(
         }
     }
     sql.push_str("SELECT name, parent, kind FROM item WHERE ");
-    let words = query.like().iter();
-    let mut wheres: Vec<String> = words
-        .map(|like| {
+    let mut wheres = Vec::new();
+    for word in query.like() {
+        let mut any = Vec::new();
+        for like in word {
             args.push(like.clone().into());
-            format!("name LIKE ?{} ESCAPE '\\'", args.len())
-        })
-        .collect();
+            any.push(format!("name LIKE ?{} ESCAPE '\\'", args.len()));
+        }
+        wheres.push(format!("({})", any.join(" OR ")));
+    }
     if sql.starts_with(UNDER) {
         wheres.push("parent IN (SELECT id FROM u)".into());
     }
@@ -544,13 +550,15 @@ impl<'c> Folders<'c> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod fixture {
+/// テスト用の台帳。画面のテストからも使えるよう、`fixture` 機能で公開する。
+#[cfg(any(test, feature = "fixture"))]
+pub mod fixture {
     use super::*;
     use rusqlite::params;
 
     /// FileDaicho が作るものと同じ形の小さな台帳。
     pub struct Ledger {
+        /// `%LOCALAPPDATA%` の代わりになるフォルダ。
         pub dir: tempfile::TempDir,
         conn: Connection,
         next: i64,
@@ -559,9 +567,11 @@ pub(crate) mod fixture {
     pub const NOW: i64 = 1_800_000_000;
 
     impl Ledger {
+        #[allow(clippy::new_without_default)] // ファイルを作るので、既定値とは呼べない
         pub fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let conn = Connection::open(dir.path().join("ledger.db")).unwrap();
+            std::fs::create_dir(dir.path().join("FileDaicho")).unwrap();
+            let conn = Connection::open(path_in(dir.path())).unwrap();
             conn.execute_batch(
                 "PRAGMA journal_mode = WAL;
                  PRAGMA application_id = 1178887027;
@@ -583,7 +593,7 @@ pub(crate) mod fixture {
         }
 
         pub fn path(&self) -> PathBuf {
-            self.dir.path().join("ledger.db")
+            path_in(self.dir.path())
         }
 
         pub fn run(&self, sql: &str) {
@@ -648,6 +658,36 @@ mod tests {
         let plan = l.folder(share, "計画");
         l.file(plan, "report-e.txt");
         l
+    }
+
+    #[test]
+    fn wide_letters_match_in_either_case() {
+        let mut l = Ledger::new();
+        let c = l.place("C:");
+        for name in [
+            "ＡＢＣ資料",
+            "ａｂｃ資料",
+            "Ａｂ資料",
+            "xＡｂＣ",
+            "Ｂ",
+            "ab",
+        ] {
+            l.file(c, name);
+        }
+        let names = |text| {
+            let found = find(&l, text, None).unwrap();
+            let mut names: Vec<_> = found.hits.into_iter().map(|h| h.name).collect();
+            names.sort();
+            assert_eq!(names.len(), found.total);
+            names
+        };
+        assert_eq!(names("ａｂc"), [""; 0], "半角と全角は別の文字");
+        assert_eq!(names("ａＢｃ"), ["xＡｂＣ", "ＡＢＣ資料", "ａｂｃ資料"]);
+        assert_eq!(names("ａｂ*"), ["ＡＢＣ資料", "Ａｂ資料", "ａｂｃ資料"]);
+        assert_eq!(
+            names("ｂ"),
+            ["xＡｂＣ", "ＡＢＣ資料", "Ａｂ資料", "Ｂ", "ａｂｃ資料"]
+        );
     }
 
     #[test]

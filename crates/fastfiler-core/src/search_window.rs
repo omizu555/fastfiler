@@ -8,9 +8,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::format::{format_modified, human_size, with_commas};
+use crate::format::with_commas;
 use crate::menu::{MenuAction, MenuItem};
-use crate::model::{entry_cmp, Column, Entry, SortState, COL_W_MIN};
+use crate::model::{entry_cmp, Column, Details, Entry, SortState, COL_W_MIN};
 use crate::scrollbar::offset_showing;
 use crate::selection::NavKey;
 
@@ -25,8 +25,8 @@ const COL_W_MAX: f32 = 2000.0;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
-    /// [x, y, 幅, 高さ]。
-    pub window: Option<[f32; 4]>,
+    /// 窓の外枠 [左, 上, 幅, 高さ] (画面のピクセル)。
+    pub bounds: Option<[i32; 4]>,
     /// `COLUMNS` の幅。
     pub cols: [f32; 3],
 }
@@ -34,7 +34,7 @@ pub struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
-            window: None,
+            bounds: None,
             cols: [380.0, 90.0, 140.0],
         }
     }
@@ -55,12 +55,8 @@ pub struct Hit {
 
 impl Hit {
     pub fn new(name: String, is_dir: bool, folder: String, reachable: bool, rank: u32) -> Self {
-        let ext = (!is_dir)
-            .then(|| name.rsplit_once('.').map(|(_, e)| e.to_string()))
-            .flatten();
-        let mut entry = Entry::new(name, is_dir, 0, 0, ext, false);
+        let mut entry = Entry::found(name, is_dir);
         entry.name_rank = rank;
-        entry.size_text = "".into();
         Self {
             entry,
             folder: folder.into(),
@@ -82,12 +78,6 @@ pub struct Found {
     pub total: u64,
     /// 台帳がいつの内容か。
     pub note: String,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct Details {
-    pub size: u64,
-    pub modified: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -397,14 +387,8 @@ impl SearchWindow {
             .filter_map(|(id, d)| Some((id, d?)))
             .collect();
         for hit in &mut self.hits {
-            let (Some(d), entry) = (known.get(&hit.id), &mut hit.entry) else {
-                continue;
-            };
-            entry.modified = d.modified;
-            entry.modified_text = format_modified(d.modified).into();
-            if !entry.is_dir {
-                entry.size = d.size;
-                entry.size_text = human_size(d.size).into();
+            if let Some(d) = known.get(&hit.id) {
+                hit.entry.fill(d);
             }
         }
         if self.sorts_by_details() {

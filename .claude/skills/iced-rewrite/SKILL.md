@@ -43,6 +43,8 @@ FastFiler を GPUI から iced へ全面移植するプロジェクトの入口�
 cargo build -p fastfiler-iced            # 開発ビルド
 cargo run -p fastfiler-iced              # 起動
 cargo test -p fastfiler-core -p fastfiler-domain   # 単体 + 統合テスト
+# 本物の窓を出すテスト (窓の開閉・復元・フォーカスに触れたとき)
+cargo test -p fastfiler-iced --test real_window -- --ignored --test-threads=1
 cargo build -p fastfiler-gpui --release  # 比較基準 (凍結版)
 ```
 

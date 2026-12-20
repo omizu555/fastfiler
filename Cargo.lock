@@ -935,6 +935,7 @@ dependencies = [
  "once_cell",
  "parking_lot",
  "regex",
+ "regex-syntax",
  "rusqlite",
  "serde",
  "serde_json",
@@ -960,6 +961,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "windows 0.58.0",
 ]
 
 [[package]]

@@ -851,43 +851,77 @@ fn opdone_reload_absorbs_watcher_debounce() {
     );
 }
 
+/// 設定の置き場所 (APPDATA) を一時フォルダに替え、使用中の hotkeys.json に触れない。
+/// 手放すと (panic 含む) 元に戻す — 残すと後続テストが変えたキーのまま走る。
+/// `exclusive()` を持っている間だけ使う。
+struct OwnSettings {
+    dir: tempfile::TempDir,
+    appdata: Option<std::ffi::OsString>,
+}
+
+impl OwnSettings {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("FastFiler")).unwrap();
+        let appdata = std::env::var_os("APPDATA");
+        // SAFETY: exclusive() 保持中 (他テストは起動も env 参照もしていない)
+        unsafe { std::env::set_var("APPDATA", dir.path()) };
+        Self { dir, appdata }
+    }
+
+    fn hotkeys(&self) -> std::path::PathBuf {
+        self.dir.path().join("FastFiler").join("hotkeys.json")
+    }
+
+    fn write_hotkeys(&self, json: &str) {
+        std::fs::write(self.hotkeys(), json).unwrap();
+    }
+}
+
+impl Drop for OwnSettings {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.hotkeys());
+        fastfiler_iced::hotkeys::reload(); // ファイルなし → 既定
+                                           // SAFETY: exclusive() 保持中
+        unsafe {
+            match &self.appdata {
+                Some(v) => std::env::set_var("APPDATA", v),
+                None => std::env::remove_var("APPDATA"),
+            }
+        }
+    }
+}
+
+/// 設定画面は本体を覆うので、登録できたかどうかをその場に出す。
+#[test]
+fn reloading_hotkeys_shows_where_the_search_window_key_works() {
+    let _g = exclusive();
+    let settings = OwnSettings::new();
+    settings.write_hotkeys(r#"{ "search-window": "f3" }"#);
+    fastfiler_iced::hotkeys::reload();
+    let mut app = boot_app();
+    let _ = app::update(&mut app, Msg::Settings(SettingsMsg::Open));
+    let shows = |app: &App, label: &str| simulator(app::view(app)).find(label).is_ok();
+    assert!(shows(&app, "検索の窓: F3 (FastFiler の使用中だけ効く)"));
+
+    settings.write_hotkeys(r#"{ "search-window": "ctrl+alt+shift+f11" }"#);
+    let mut ui = simulator(app::view(&app));
+    ui.click("再読み込み").unwrap();
+    let messages: Vec<Msg> = ui.into_messages().collect();
+    for message in messages {
+        let _ = app::update(&mut app, message);
+    }
+    let label = "検索の窓: Ctrl+Alt+Shift+F11 (ほかのアプリの使用中も効く)";
+    assert!(shows(&app, label));
+}
+
 /// 検索ショートカットの実証 (実機報告「Ctrl+F で検索ボックスが出ない」の切り分け)。
 /// hotkeys.json のカスタム (search: ctrl+k) が生きている環境では Ctrl+F は
 /// 割り当てが無いのが正しい — 既定とカスタムの両方をヘッドレスで検証する。
 #[test]
 fn search_shortcut_opens_search_bar() {
     let _g = exclusive();
-    // APPDATA をテスト用に隔離 (実ユーザーの hotkeys.json に依存しない)
-    let base = std::env::temp_dir().join(format!("ff_hk_{}", std::process::id()));
-    std::fs::create_dir_all(base.join("FastFiler")).unwrap();
-    // 終了時 (panic 含む) に APPDATA とホットキーを既定へ戻す — 残すと後続テストが
-    // Ctrl+K 割当・消えたフォルダのまま走る
-    struct Restore {
-        base: std::path::PathBuf,
-        appdata: Option<std::ffi::OsString>,
-    }
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(self.base.join("FastFiler").join("hotkeys.json"));
-            fastfiler_iced::hotkeys::reload(); // ファイルなし → 既定
-            let _ = std::fs::remove_dir_all(&self.base);
-            // SAFETY: exclusive() 保持中 (他テストは起動も env 参照もしていない)
-            unsafe {
-                match &self.appdata {
-                    Some(v) => std::env::set_var("APPDATA", v),
-                    None => std::env::remove_var("APPDATA"),
-                }
-            }
-        }
-    }
-    let _restore = Restore {
-        base: base.clone(),
-        appdata: std::env::var_os("APPDATA"),
-    };
-    // SAFETY: exclusive() 保持中
-    unsafe {
-        std::env::set_var("APPDATA", &base);
-    }
+    let settings = OwnSettings::new();
 
     let press = |app: &mut App, ch: &str| {
         let iced::Event::Keyboard(ev) = key_pressed(
@@ -914,11 +948,7 @@ fn search_shortcut_opens_search_bar() {
     );
 
     // カスタム (search: ctrl+k): Ctrl+K で開き、Ctrl+F では開かない
-    std::fs::write(
-        base.join("FastFiler").join("hotkeys.json"),
-        r#"{ "search": "ctrl+k" }"#,
-    )
-    .unwrap();
+    settings.write_hotkeys(r#"{ "search": "ctrl+k" }"#);
     fastfiler_iced::hotkeys::reload();
     let mut app2 = boot_app();
     press(&mut app2, "f");

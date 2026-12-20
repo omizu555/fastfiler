@@ -1,7 +1,7 @@
 //! フォルダの下の検索。FileDaicho の台帳を引き、使えなければその場でたどって探す。
-//! 結果はイベント (`search-hits` / `search-done`) で少しずつ届ける。
+//! 結果はイベント (`search-hits` / `search-done` / `search-details`) で少しずつ届ける。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,6 +11,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 
 use crate::events::{self, EventSink};
+use crate::fs::{self, Details};
 use crate::ledger::{self, Unusable};
 use crate::query::Query;
 
@@ -19,12 +20,24 @@ pub struct SearchHit {
     pub path: String,
     pub name: String,
     pub is_dir: bool,
+    /// まだ調べていなければ None (あとから `SearchDetails` で届く)。
+    pub details: Option<Details>,
 }
 
 #[derive(Serialize, Clone)]
 pub struct SearchHits {
     pub job_id: u64,
     pub hits: Vec<SearchHit>,
+}
+
+/// 届けた項目のサイズと日時。完了の知らせのあとに届く。
+#[derive(Serialize, Clone)]
+pub struct SearchDetails {
+    pub job_id: u64,
+    /// 届けた項目の何番目からか。
+    pub start: usize,
+    /// 無くなっていた項目は None。
+    pub details: Vec<Option<Details>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -97,11 +110,13 @@ struct Job {
 impl Job {
     fn run(&self, query: Option<Query>) {
         let (mut total, mut more, mut note) = (0, false, None);
+        let mut listed = Vec::new();
         if let Some(query) = query {
             match self.ask_ledger(&query) {
                 Ok(found) => {
                     total = found.total;
                     note = (!found.caveats.is_empty()).then(|| found.caveats.join("。"));
+                    listed = found.hits;
                 }
                 Err(Unusable::Canceled) => {}
                 Err(why) => {
@@ -118,6 +133,29 @@ impl Job {
             note,
         };
         events::emit(self.sink.as_ref(), "search-done", &done);
+        self.send_details(&listed);
+    }
+
+    /// 台帳に無いサイズと日時を、ディスクで調べて届ける。
+    fn send_details(&self, hits: &[ledger::Hit]) {
+        /// 1 度に届ける件数。共有フォルダでは 1 件に数ミリ秒かかる。
+        const CHUNK: usize = 100;
+        for (i, hits) in hits.chunks(CHUNK).enumerate() {
+            let mut details = Vec::with_capacity(hits.len());
+            for hit in hits {
+                if self.canceled() {
+                    return;
+                }
+                let path = hit.reachable.then(|| hit.path());
+                details.push(path.and_then(|p| fs::details(Path::new(&p))));
+            }
+            let chunk = SearchDetails {
+                job_id: self.job_id,
+                start: i * CHUNK,
+                details,
+            };
+            events::emit(self.sink.as_ref(), "search-details", &chunk);
+        }
     }
 
     fn canceled(&self) -> bool {
@@ -140,6 +178,7 @@ impl Job {
             path: h.path(),
             name: h.name.clone(),
             is_dir: h.is_dir,
+            details: None,
         });
         self.send(hits.collect());
         Ok(found)
@@ -176,6 +215,7 @@ impl Job {
                 path: entry.path().to_string_lossy().into_owned(),
                 name: name.to_owned(),
                 is_dir: entry.file_type().is_some_and(|t| t.is_dir()),
+                details: entry.metadata().ok().map(|m| Details::from(&m)),
             });
         }
         self.send(found);
@@ -188,7 +228,6 @@ mod tests {
     use super::*;
     use crate::ledger::fixture::Ledger;
     use serde_json::Value;
-    use std::path::Path;
     use std::sync::mpsc;
 
     struct Sink(Mutex<mpsc::Sender<(String, Value)>>);
@@ -198,8 +237,13 @@ mod tests {
         }
     }
 
-    /// 検索して、(見つかったパス, 完了の知らせ) を返す。
-    fn run(root: &Path, text: &str, ledger: Option<PathBuf>, max: usize) -> (Vec<String>, Value) {
+    /// 検索して、届いたイベントを全部返す。
+    fn events(
+        root: &Path,
+        text: &str,
+        ledger: Option<PathBuf>,
+        max: usize,
+    ) -> Vec<(String, Value)> {
         let (tx, rx) = mpsc::channel();
         let opts = SearchOptions {
             ledger,
@@ -208,9 +252,15 @@ mod tests {
         let state = SearchState::default();
         let sink = Arc::new(Sink(Mutex::new(tx)));
         let id = state.start_with_sink(sink, root.to_path_buf(), text, opts);
+        let all: Vec<_> = rx.into_iter().collect();
+        assert!(all.iter().all(|(_, payload)| payload["job_id"] == id));
+        all
+    }
+
+    /// 検索して、(見つかったパス, 完了の知らせ) を返す。
+    fn run(root: &Path, text: &str, ledger: Option<PathBuf>, max: usize) -> (Vec<String>, Value) {
         let mut paths = Vec::new();
-        for (event, payload) in rx {
-            assert_eq!(payload["job_id"], id);
+        for (event, payload) in events(root, text, ledger, max) {
             if event == "search-done" {
                 paths.sort();
                 return (paths, payload);
@@ -280,6 +330,34 @@ mod tests {
             let (paths, _) = run(&root, "report 2026", ledger, 100);
             assert_eq!(paths, [path("2026 Report.txt")], "言葉の書き方は台帳と同じ");
         }
+    }
+
+    #[test]
+    fn tells_size_and_date_without_delaying_the_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (l, top) = ledger_for(tmp.path());
+        for name in ["a1", "a2", "a3"] {
+            l.file(top, name);
+        }
+        std::fs::write(tmp.path().join("a1"), "12345").unwrap();
+        std::fs::write(tmp.path().join("a3"), "1").unwrap();
+
+        // 台帳には名前しか無い。件数まで伝えてから、ディスクを見に行く
+        let got = events(tmp.path(), "a", Some(l.path()), 10);
+        let order: Vec<_> = got.iter().map(|(event, _)| event.as_str()).collect();
+        assert_eq!(order, ["search-hits", "search-done", "search-details"]);
+        assert_eq!(got[0].1["hits"][0]["details"], Value::Null);
+        assert_eq!(got[2].1["start"], 0);
+        let details = &got[2].1["details"];
+        assert_eq!(details[0]["size"], 5);
+        assert!(details[0]["modified"].as_i64().unwrap() > 1_700_000_000);
+        assert_eq!(details[1], Value::Null, "もう無いファイル");
+        assert_eq!(details[2]["size"], 1);
+
+        // たどって探すときは、その場で分かる
+        let got = events(tmp.path(), "a1", None, 10);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].1["hits"][0]["details"]["size"], 5);
     }
 
     #[test]

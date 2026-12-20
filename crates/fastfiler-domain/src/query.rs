@@ -5,13 +5,14 @@
 //! - 大文字と小文字は区別しない (全角の英字なども)
 
 use regex::{Regex, RegexBuilder};
+use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
 
 #[derive(Debug, Clone)]
 pub struct Query {
     terms: Vec<Regex>,
-    /// 台帳 (SQLite) で先に絞るための `LIKE` の形。`matches` より広く拾うことはあっても、
-    /// 取りこぼしはしない。逃がし文字は `\`。
-    like: Vec<String>,
+    /// 台帳 (SQLite) で先に絞るための `LIKE` の形。言葉ごとに、どれかに合えばよい。
+    /// `matches` より広く拾うことはあっても、取りこぼしはしない。逃がし文字は `\`。
+    like: Vec<Vec<String>>,
     like_is_exact: bool,
 }
 
@@ -35,35 +36,30 @@ impl Query {
 
     fn add(&mut self, word: &str) -> Option<()> {
         let whole = word.contains(['*', '?']);
-        let (mut re, mut like) = (String::new(), String::new());
+        let edge = if whole { "" } else { "%" };
+        let (mut re, mut like) = (String::new(), vec![edge.to_string()]);
         for c in word.chars() {
-            match c {
-                '*' => {
-                    re.push_str(".*");
-                    like.push('%');
-                }
-                '?' => {
-                    re.push('.');
-                    like.push('_');
-                }
-                _ => {
-                    re.push_str(&regex::escape(c.encode_utf8(&mut [0; 4])));
-                    if !c.is_ascii() && (c.is_lowercase() || c.is_uppercase()) {
-                        like.push('%');
-                        self.like_is_exact = false;
-                    } else {
-                        if matches!(c, '%' | '_' | '\\') {
-                            like.push('\\');
-                        }
-                        like.push(c);
-                    }
-                }
+            let (as_re, as_like) = match c {
+                '*' => (".*".into(), "%".into()),
+                '?' => (".".into(), "_".into()),
+                '%' | '_' | '\\' => (regex::escape(&c.to_string()), format!("\\{c}")),
+                _ => (regex::escape(&c.to_string()), c.to_string()),
+            };
+            re.push_str(&as_re);
+            let cases = if c.is_ascii() { vec![c] } else { cases(c) };
+            if cases.len() > 1 && like.len() == 1 {
+                let start = like.remove(0);
+                like.extend(cases.iter().map(|c| format!("{start}{c}")));
+                continue;
             }
+            // 2 文字目からは組み合わせが増えすぎるので、どの文字でもよいことにする
+            self.like_is_exact &= cases.len() == 1;
+            let next = if cases.len() == 1 { &as_like } else { "_" };
+            like.iter_mut().for_each(|l| l.push_str(next));
         }
+        like.iter_mut().for_each(|l| l.push_str(edge));
         if whole {
             re = format!("^{re}$");
-        } else {
-            like = format!("%{like}%");
         }
         let mut builder = RegexBuilder::new(&re);
         builder.case_insensitive(true).dot_matches_new_line(true);
@@ -77,7 +73,7 @@ impl Query {
         self.terms.iter().all(|t| t.is_match(name))
     }
 
-    pub fn like(&self) -> &[String] {
+    pub fn like(&self) -> &[Vec<String>] {
         &self.like
     }
 
@@ -86,6 +82,13 @@ impl Query {
     pub fn like_is_exact(&self) -> bool {
         self.like_is_exact
     }
+}
+
+/// `matches` が同じとみなす文字 (大文字と小文字)。`c` 自身も入る。
+fn cases(c: char) -> Vec<char> {
+    let mut class = ClassUnicode::new([ClassUnicodeRange::new(c, c)]);
+    class.case_fold_simple();
+    class.iter().flat_map(|r| r.start()..=r.end()).collect()
 }
 
 /// 空白で区切る。引用符は取り除き、その中の空白では区切らない。
@@ -162,7 +165,10 @@ mod tests {
         assert_eq!(hits("a.b", &names), ["a.b"]);
         assert_eq!(hits("c++ [1]", &names), ["c++ [1].txt"]);
         assert_eq!(hits("100%", &names), ["100%"]);
-        assert_eq!(Query::parse("100%_\\").unwrap().like(), ["%100\\%\\_\\\\%"]);
+        assert_eq!(
+            Query::parse("100%_\\").unwrap().like(),
+            [["%100\\%\\_\\\\%"]]
+        );
     }
 
     #[test]
@@ -179,17 +185,18 @@ mod tests {
 
     #[test]
     fn like_narrows_without_missing() {
-        let like = |t: &str| {
-            let q = Query::parse(t).unwrap();
-            (q.like().to_vec(), q.like_is_exact())
+        let check = |text: &str, like: &[&[&str]], exact: bool| {
+            let q = Query::parse(text).unwrap();
+            assert_eq!(q.like(), like, "{text}");
+            assert_eq!(q.like_is_exact(), exact, "{text}");
         };
-        assert_eq!(
-            like("見積 Ab"),
-            (vec!["%見積%".into(), "%Ab%".into()], true)
-        );
-        assert_eq!(like("*.rs"), (vec!["%.rs".into()], true));
-        assert_eq!(like("a?c*"), (vec!["a_c%".into()], true));
+        check("見積 Ab", &[&["%見積%"], &["%Ab%"]], true);
+        check("*.rs", &[&["%.rs"]], true);
+        check("a?c*", &[&["a_c%"]], true);
         // 全角の英字は、SQLite では大文字と小文字が別の文字になる
-        assert_eq!(like("Ａx"), (vec!["%%x%".into()], false));
+        check("Ａx", &[&["%Ａx%", "%ａx%"]], true);
+        check("xａＢ", &[&["%xＡ_%", "%xａ_%"]], false);
+        check("ａ* b", &[&["Ａ%", "ａ%"], &["%b%"]], true);
+        check("ς", &[&["%Σ%", "%ς%", "%σ%"]], true);
     }
 }

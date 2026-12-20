@@ -106,6 +106,27 @@ pub fn list_dir(path: String) -> AppResult<Vec<FileEntry>> {
     Ok(out)
 }
 
+/// サイズと更新日時 (UNIX 秒)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Details {
+    pub size: u64,
+    pub modified: i64,
+}
+
+impl From<&fs::Metadata> for Details {
+    fn from(meta: &fs::Metadata) -> Self {
+        Self {
+            size: meta.len(),
+            modified: meta.modified().map(to_unix_secs).unwrap_or(0),
+        }
+    }
+}
+
+/// リンクはたどらず、それ自身を調べる。無ければ None。
+pub fn details(path: &Path) -> Option<Details> {
+    fs::symlink_metadata(path).ok().map(|m| Details::from(&m))
+}
+
 pub fn stat_path(path: String) -> AppResult<FileEntry> {
     let p = PathBuf::from(&path);
     let meta = fs::metadata(&p)?;

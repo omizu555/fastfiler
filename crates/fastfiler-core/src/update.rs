@@ -1011,12 +1011,26 @@ fn update_domain_event(p: &mut PaneState, id: PaneId, ev: DomainEvent) -> Vec<Ef
                 return vec![];
             }
             for h in hits {
-                let ext = (!h.is_dir)
-                    .then(|| h.name.rsplit_once('.').map(|(_, e)| e.to_string()))
-                    .flatten();
-                sui.hits
-                    .push(Entry::new(h.name, h.is_dir, 0, 0, ext, false));
+                let mut entry = Entry::found(h.name, h.is_dir);
+                if let Some(d) = &h.details {
+                    entry.fill(d);
+                }
+                sui.hits.push(entry);
                 sui.hit_paths.push((h.path.into(), h.is_dir));
+            }
+            vec![]
+        }
+        DomainEvent::SearchDetails {
+            job_id,
+            start,
+            details,
+        } => {
+            if let Some(sui) = p.search.as_mut().filter(|s| s.job_id == Some(job_id)) {
+                for (hit, details) in sui.hits.iter_mut().skip(start).zip(&details) {
+                    if let Some(d) = details {
+                        hit.fill(d);
+                    }
+                }
             }
             vec![]
         }
@@ -1264,7 +1278,7 @@ fn start_load(p: &mut PaneState, id: PaneId, path: std::path::PathBuf) -> Vec<Ef
 mod tests {
     use super::*;
     use crate::domain_event::SearchHit;
-    use crate::model::{Entry, SortState};
+    use crate::model::{Details, Entry, SortState};
     use std::path::PathBuf;
 
     fn entry(name: &str, is_dir: bool) -> Entry {
@@ -1606,7 +1620,53 @@ mod tests {
             path: path.into(),
             name: path.rsplit('\\').next().unwrap().into(),
             is_dir: false,
+            details: None,
         }
+    }
+
+    #[test]
+    fn search_results_get_their_size_later() {
+        let mut p = pane_with(&[]);
+        let mut send = |msg| update_pane(&mut p, PaneId::default(), false, msg);
+        send(PaneMsg::OpenSearch);
+        send(PaneMsg::SearchInput("a".into()));
+        send(PaneMsg::SearchCommit);
+        send(PaneMsg::SearchStarted(1));
+        let known = |size| {
+            Some(Details {
+                size,
+                modified: 1_700_000_000,
+            })
+        };
+        let hits = vec![
+            search_hit("C:\\x\\a1"),
+            search_hit("C:\\x\\a2"),
+            SearchHit {
+                details: known(3),
+                ..search_hit("C:\\x\\a3")
+            },
+            search_hit("C:\\x\\a4"),
+        ];
+        send(PaneMsg::Domain(DomainEvent::SearchHits { job_id: 1, hits }));
+        let details = |job_id, start, details| {
+            PaneMsg::Domain(DomainEvent::SearchDetails {
+                job_id,
+                start,
+                details,
+            })
+        };
+        send(details(1, 1, vec![known(2048)]));
+        send(details(9, 0, vec![known(9)])); // 前の検索の分
+        send(details(1, 3, vec![None, known(9)]));
+        let hits = &p.search.as_ref().unwrap().hits;
+        let sizes: Vec<_> = hits.iter().map(|h| &*h.size_text).collect();
+        assert_eq!(
+            sizes,
+            ["", "2.0 KB", "3 B", ""],
+            "分かるまで 0 B とは出さない"
+        );
+        assert!(!hits[1].modified_text.is_empty());
+        assert_eq!(&*hits[0].modified_text, "");
     }
 
     #[test]

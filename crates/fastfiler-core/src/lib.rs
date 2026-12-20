@@ -28,7 +28,7 @@ pub use app_model::{AppModel, TabState};
 pub use bsp::{PaneNode, SplitDir};
 pub use domain_event::DomainEvent;
 pub use effect::Effect;
-pub use model::{Column, Entry, Overlay, PaneId, PaneState, SortState};
+pub use model::{Column, Details, Entry, Overlay, PaneId, PaneState, SortState};
 pub use msg::PaneMsg;
 pub use selection::NavKey;
 pub use update_app::{AppMsg, TabMsg};
