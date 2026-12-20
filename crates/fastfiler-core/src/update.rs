@@ -2,6 +2,7 @@
 
 use crate::domain_event::DomainEvent;
 use crate::effect::Effect;
+use crate::format::with_commas;
 use crate::menu::{self, MenuAction, MenuItem};
 use crate::model::{
     same_drive, sort_entries, Column, Entry, JobStatus, ModalKind, Overlay, PaneId, PaneState,
@@ -154,7 +155,8 @@ pub fn update_pane(p: &mut PaneState, id: PaneId, locked: bool, msg: PaneMsg) ->
                 Column::Modified => p.col_widths[0] = w,
                 Column::Size => p.col_widths[1] = w,
                 Column::Type => p.col_widths[2] = w,
-                Column::Name => {} // 名前列は残り吸収なのでリサイズ対象外
+                // 名前列は残りを吸収するのでリサイズ対象外。フォルダ列はペインに無い
+                Column::Name | Column::Folder => {}
             }
             vec![]
         }
@@ -163,8 +165,7 @@ pub fn update_pane(p: &mut PaneState, id: PaneId, locked: bool, msg: PaneMsg) ->
             vec![]
         }
         PaneMsg::ViewportChanged { height } => {
-            p.viewport_h = height;
-            p.scroll_offset = p.scroll_offset.clamp(0.0, p.max_scroll());
+            p.set_viewport_h(height);
             vec![]
         }
         PaneMsg::Nav(key, shift) => {
@@ -932,7 +933,8 @@ fn run_menu_action(
             };
             vec![Effect::ShowProperties { path }]
         }
-        MenuAction::Submenu => vec![], // キャンセル等 (閉じるだけ)
+        // キャンセル等 (閉じるだけ)。後の 2 つは検索の窓のメニューにしか出ない
+        MenuAction::Submenu | MenuAction::Reveal | MenuAction::CopyPath => vec![],
     }
 }
 
@@ -997,55 +999,53 @@ fn update_domain_event(p: &mut PaneState, id: PaneId, ev: DomainEvent) -> Vec<Ef
             // なっても世代キャンセルで最後の 1 回だけが反映される)
             reload(p, id)
         }
-        DomainEvent::SearchHit {
-            job_id,
-            path,
-            name,
-            is_dir,
-        } => {
-            if let Some(sui) = &mut p.search {
-                // 旧検索の遅延ヒットを捨てる (SearchDone と同じガード)。
-                // job_id は StartSearch 実行側が検索スレッド起動前に
-                // SearchStarted で同期確定させているため、新検索のヒットを
-                // 誤って落とすことはない (app.rs:1144 の先例パターン)
-                if sui.job_id != Some(job_id) {
-                    return vec![];
-                }
-                if sui.showing {
-                    let pb = std::path::PathBuf::from(&path);
-                    let ext = (!is_dir)
-                        .then(|| name.rsplit_once('.').map(|(_, e)| e.to_string()))
-                        .flatten();
-                    // 検索結果行: 名前列にフルパスの親を出す代わりに名前のみ
-                    // (GPUI 版と同じ見た目は Phase 7 で照合)
-                    sui.hits.push(Entry::new(name, is_dir, 0, 0, ext, false));
-                    sui.hit_paths.push((pb, is_dir));
-                }
+        DomainEvent::SearchHits { job_id, hits } => {
+            let Some(sui) = &mut p.search else {
+                return vec![];
+            };
+            // 旧検索の遅延ヒットを捨てる (SearchDone と同じガード)。
+            // job_id は StartSearch 実行側が検索スレッド起動前に
+            // SearchStarted で同期確定させているため、新検索のヒットを
+            // 誤って落とすことはない (app.rs run_effects の StartSearch)
+            if sui.job_id != Some(job_id) || !sui.showing {
+                return vec![];
+            }
+            for h in hits {
+                let ext = (!h.is_dir)
+                    .then(|| h.name.rsplit_once('.').map(|(_, e)| e.to_string()))
+                    .flatten();
+                sui.hits
+                    .push(Entry::new(h.name, h.is_dir, 0, 0, ext, false));
+                sui.hit_paths.push((h.path.into(), h.is_dir));
             }
             vec![]
         }
         DomainEvent::SearchDone {
             job_id,
             total,
+            more,
             canceled,
-            fallback,
-            error,
+            note,
         } => {
-            if let Some(sui) = &mut p.search {
-                if sui.job_id != Some(job_id) {
-                    return vec![]; // 旧検索の完了通知は無視
-                }
-                sui.running = false;
-                sui.summary = Some(if let Some(e) = error {
-                    format!("検索エラー: {e}")
-                } else if canceled {
-                    "検索をキャンセルしました".into()
-                } else if fallback {
-                    format!("{total} 件 (内蔵検索)")
-                } else {
-                    format!("{total} 件")
-                });
+            let Some(sui) = &mut p.search else {
+                return vec![];
+            };
+            if sui.job_id != Some(job_id) {
+                return vec![]; // 旧検索の完了通知は無視
             }
+            sui.running = false;
+            let shown = sui.hits.len();
+            sui.summary = Some(if canceled {
+                "検索をキャンセルしました".into()
+            } else if more {
+                format!("{} 件以上", with_commas(total))
+            } else if (shown as u64) < total {
+                let (all, first) = (with_commas(total), with_commas(shown as u64));
+                format!("{all} 件 (先頭 {first} 件)")
+            } else {
+                format!("{} 件", with_commas(total))
+            });
+            sui.note = note;
             vec![]
         }
         DomainEvent::Unknown { .. } => vec![],
@@ -1084,7 +1084,9 @@ fn update_search(p: &mut PaneState, id: PaneId, msg: PaneMsg) -> Vec<Effect> {
             sui.hits.clear();
             sui.hit_paths.clear();
             sui.summary = None;
+            sui.note = None;
             sui.job_id = None; // StartSearch 実行側が SearchStarted 相当で確定する
+            p.status_msg = None;
             p.cursor = None;
             p.selected.clear();
             // 表示リストが hits (空) に切り替わる — 深スクロールを持ち越すと
@@ -1261,6 +1263,7 @@ fn start_load(p: &mut PaneState, id: PaneId, path: std::path::PathBuf) -> Vec<Ef
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain_event::SearchHit;
     use crate::model::{Entry, SortState};
     use std::path::PathBuf;
 
@@ -1297,6 +1300,27 @@ mod tests {
                 path: PathBuf::from("C:\\root\\sub")
             }]
         );
+    }
+
+    /// 長いパスを開くとパス欄が 2 行になり、一覧はそのぶん後から縮む。
+    #[test]
+    fn the_cursor_row_stays_visible_when_the_list_shrinks() {
+        let resize = |p: &mut PaneState, height| {
+            let msg = PaneMsg::ViewportChanged { height };
+            update_pane(p, PaneId::default(), false, msg);
+            p.scroll_offset
+        };
+        let names = [("a.txt", false); 40];
+        let mut p = pane_with(&names);
+        let row_h = p.row_h;
+        resize(&mut p, row_h * 10.0);
+        p.cursor = Some(19);
+        p.scroll_offset = row_h * 10.0; // 最後の行がカーソル
+        assert_eq!(resize(&mut p, row_h * 9.0), row_h * 11.0);
+
+        // 自分で動かして見えなくしたカーソルへは戻さない
+        p.scroll_offset = 0.0;
+        assert_eq!(resize(&mut p, row_h * 8.0), 0.0);
     }
 
     #[test]
@@ -1577,6 +1601,53 @@ mod tests {
         assert_eq!(p.disk_free(), Some(10));
     }
 
+    fn search_hit(path: &str) -> SearchHit {
+        SearchHit {
+            path: path.into(),
+            name: path.rsplit('\\').next().unwrap().into(),
+            is_dir: false,
+        }
+    }
+
+    #[test]
+    fn search_result_tells_how_many_and_why_it_was_slow() {
+        // (届いた件数, 全体の件数, 上限でやめたか) → 検索バーの表示
+        let cases = [
+            (2, 2, false, "2 件"),
+            (2, 6041, false, "6,041 件 (先頭 2 件)"),
+            (2, 2, true, "2 件以上"),
+            (0, 0, false, "0 件"),
+        ];
+        let ends = [PaneMsg::SearchCommit, PaneMsg::SearchClose];
+        let cases = cases.iter().flat_map(|c| ends.iter().map(move |e| (*c, e)));
+        for ((shown, total, more, expect), end) in cases {
+            let mut p = pane_with(&[]);
+            let mut send = |msg| update_pane(&mut p, PaneId::default(), false, msg);
+            send(PaneMsg::OpenSearch);
+            send(PaneMsg::SearchInput("a".into()));
+            send(PaneMsg::SearchCommit);
+            send(PaneMsg::SearchStarted(1));
+            send(PaneMsg::Domain(DomainEvent::SearchHits {
+                job_id: 1,
+                hits: vec![search_hit("C:\\x\\a.txt"); shown],
+            }));
+            send(PaneMsg::Domain(DomainEvent::SearchDone {
+                job_id: 1,
+                total,
+                more,
+                canceled: false,
+                note: more.then(|| "台帳に載っていない場所です".into()),
+            }));
+            let sui = p.search.as_ref().unwrap();
+            assert_eq!(sui.summary.as_deref(), Some(expect));
+            assert!(!sui.running);
+            // 理由は長いので、検索バーではなくフッタに出す
+            assert_eq!(p.footer_note().is_some(), more);
+            update_pane(&mut p, PaneId::default(), false, end.clone());
+            assert_eq!(p.footer_note(), None, "次の検索や、閉じた後に残さない");
+        }
+    }
+
     #[test]
     fn stale_search_hits_are_dropped() {
         // 検索を打ち直したとき、旧 job のヒットが新結果に混入しない (B-1)
@@ -1591,11 +1662,9 @@ mod tests {
         update_pane(&mut p, PaneId::default(), false, PaneMsg::SearchCommit);
         update_pane(&mut p, PaneId::default(), false, PaneMsg::SearchStarted(2));
         let hit = |job_id: u64| {
-            PaneMsg::Domain(DomainEvent::SearchHit {
+            PaneMsg::Domain(DomainEvent::SearchHits {
                 job_id,
-                path: "C:\\x\\old.txt".into(),
-                name: "old.txt".into(),
-                is_dir: false,
+                hits: vec![search_hit("C:\\x\\old.txt")],
             })
         };
         // 旧 job (1) のヒットは捨てられ、現 job (2) のヒットだけ載る

@@ -22,7 +22,6 @@ pub enum SettingsMsg {
     SetFontSize(f32),
     SetFontFamily(String),
     SetFontFilter(String),
-    SetPort(String),
     SetTabColumns(u8),
     SetRenderer(String),
     SetShowTreeButton(bool),
@@ -33,11 +32,10 @@ pub enum SettingsMsg {
 }
 
 /// 設定画面の view。テーマ名一覧は毎回 theme::theme_names() から取る。
-/// `port_input` はポート欄の編集バッファ、`fonts` はインストール済みフォント
-/// ファミリー一覧 (App が設定画面を開くときに一度だけ列挙してキャッシュ)。
+/// `fonts` はインストール済みフォントファミリー一覧 (App が設定画面を開くときに一度だけ
+/// 列挙してキャッシュ)。
 pub fn view<'a>(
     settings: &'a AppSettings,
-    port_input: &'a str,
     fonts: &[String],
     font_filter: &'a str,
 ) -> Element<'a, SettingsMsg> {
@@ -125,15 +123,6 @@ pub fn view<'a>(
     }
     let font_row = font_col;
 
-    let port_row = row![
-        text_input("80", port_input)
-            .on_input(SettingsMsg::SetPort)
-            .width(90),
-        text("Everything (HTTP) のポート。未起動なら内蔵検索に自動フォールバック").size(11),
-    ]
-    .spacing(10)
-    .align_y(iced::Alignment::Center);
-
     let tabs_row = row![
         text("タブバー列数").size(12),
         pick_list(
@@ -207,7 +196,6 @@ pub fn view<'a>(
         section("フォント (一覧の行高が追従)"),
         font_row,
         section("検索"),
-        port_row,
         section("タブバー"),
         tabs_row,
         section("レンダラ (再起動後に反映)"),

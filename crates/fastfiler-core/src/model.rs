@@ -89,10 +89,12 @@ impl Entry {
     }
 }
 
-/// ソート対象の列 (GPUI 版 SortCol と同一)。
+/// 一覧の列。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Column {
     Name,
+    /// 入っているフォルダ (検索の窓だけ)。
+    Folder,
     Modified,
     Size,
     Type,
@@ -128,7 +130,8 @@ pub fn entry_cmp(a: &Entry, b: &Entry, sort: SortState) -> std::cmp::Ordering {
             .then_with(|| a.name_lower.cmp(&b.name_lower))
     };
     let ord = match sort.col {
-        Column::Name => by_name(),
+        // フォルダは Entry が知らないので、検索の窓が自分で比べる
+        Column::Name | Column::Folder => by_name(),
         Column::Modified => a.modified.cmp(&b.modified),
         Column::Size => a.size.cmp(&b.size),
         Column::Type => a.ext.cmp(&b.ext).then_with(by_name),
@@ -212,6 +215,8 @@ pub struct SearchUi {
     pub hits: Vec<Entry>,
     pub hit_paths: Vec<(std::path::PathBuf, bool)>,
     pub summary: Option<String>,
+    /// 結果が欠けているかもしれない理由など (フッタに出す。検索を閉じると消える)。
+    pub note: Option<String>,
 }
 
 /// 実行中のファイルジョブ (フッタの進捗表示 + キャンセル対象)。
@@ -393,6 +398,12 @@ impl PaneState {
         s
     }
 
+    /// フッタに件数の代わりに出す知らせ。
+    pub fn footer_note(&self) -> Option<&str> {
+        let search = self.search.as_ref().and_then(|s| s.note.as_ref());
+        self.status_msg.as_ref().or(search).map(String::as_str)
+    }
+
     /// 表示中フォルダのあるドライブの空き容量 (まだ分からなければ None)。
     pub fn disk_free(&self) -> Option<u64> {
         let (path, bytes) = self.free_space.as_ref()?;
@@ -404,17 +415,31 @@ impl PaneState {
         (self.visible_len() as f32 * self.row_h - self.viewport_h).max(0.0)
     }
 
+    /// 一覧の高さが変わった。見えていたカーソル行は、見えたままにする (自分でスクロールして
+    /// 見えなくした行へは戻さない)。高さがまだ分からなかった間は、見えていたものとみなす。
+    pub fn set_viewport_h(&mut self, height: f32) {
+        let was_visible = self.cursor.is_some_and(|ix| {
+            let y = ix as f32 * self.row_h - self.scroll_offset;
+            // 1px は計算の端数の分
+            self.viewport_h == 0.0 || (y > -1.0 && y + self.row_h < self.viewport_h + 1.0)
+        });
+        self.viewport_h = height;
+        if was_visible {
+            self.ensure_cursor_visible();
+        }
+        self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll());
+    }
+
     /// カーソル行が可視範囲に入るよう scroll_offset を調整する。
     pub fn ensure_cursor_visible(&mut self) {
         let Some(ix) = self.cursor else { return };
-        let top = ix as f32 * self.row_h;
-        let bottom = top + self.row_h;
-        if top < self.scroll_offset {
-            self.scroll_offset = top;
-        } else if self.viewport_h > 0.0 && bottom > self.scroll_offset + self.viewport_h {
-            self.scroll_offset = bottom - self.viewport_h;
-        }
-        self.scroll_offset = self.scroll_offset.clamp(0.0, self.max_scroll());
+        let offset = crate::scrollbar::offset_showing(
+            ix as f32 * self.row_h,
+            self.row_h,
+            self.viewport_h,
+            self.scroll_offset,
+        );
+        self.scroll_offset = offset.clamp(0.0, self.max_scroll());
     }
 }
 

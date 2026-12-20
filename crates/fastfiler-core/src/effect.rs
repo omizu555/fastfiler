@@ -100,7 +100,7 @@ pub enum Effect {
     LoadTreeChildren {
         path: PathBuf,
     },
-    /// 検索開始 (Everything → 内蔵フォールバックは domain 側)。
+    /// 検索開始 (台帳を引くか、その場で探すかは domain 側が決める)。
     StartSearch {
         pane: PaneId,
         root: PathBuf,

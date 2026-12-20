@@ -238,22 +238,11 @@ pub fn run(effect: Effect, jobs: &Jobs) -> Task<Msg> {
             ))
         }),
         Effect::OpenFile { path } => {
-            // フォルダを指すショートカットはエクスプローラでなく新規タブで開く
-            // (実機要望)。resolve_shortcut は COM 必須だが、ここは update と同じ
-            // UI スレッド (main 冒頭で OLE/COM 初期化済み) なので同期解決してよい。
-            // 解決できなければ従来どおり shell へ (エクスプローラ起動等)
-            if path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-            {
-                if let Some(link) = shell::resolve_shortcut(&path.to_string_lossy()) {
-                    let target = PathBuf::from(&link.target);
-                    if target.is_dir() {
-                        return Task::done(Msg::Core(AppMsg::Tab(
-                            fastfiler_core::update_app::TabMsg::OpenFor(target),
-                        )));
-                    }
-                }
+            // フォルダを指すショートカットはエクスプローラでなく新規タブで開く (実機要望)
+            if let Some(folder) = folder_shortcut(&path) {
+                return Task::done(Msg::Core(AppMsg::Tab(
+                    fastfiler_core::update_app::TabMsg::OpenFor(folder),
+                )));
             }
             // domain 側が専用スレッドで ShellExecuteW する (UI 再入なし)
             shell::open_with_shell_async(path.to_string_lossy().to_string());
@@ -521,6 +510,16 @@ fn blocking_op(
     })
 }
 
+/// フォルダを指すショートカットなら、その先。解決できなければ None (ふつうのファイルと
+/// して shell に任せる)。COM が要るので UI スレッド (main 冒頭で初期化済み) で呼ぶ。
+pub fn folder_shortcut(path: &Path) -> Option<PathBuf> {
+    let is_link = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    let link = is_link.then(|| shell::resolve_shortcut(&path.to_string_lossy()))??;
+    Some(PathBuf::from(link.target)).filter(|target| target.is_dir())
+}
+
 /// 右クリックメニューの文脈を同期採取する (templates / commands / can_paste)。
 /// いずれも軽量なローカル I/O (GPUI 版もメニュー展開時に同期取得)。
 pub fn collect_menu_context() -> (
@@ -561,31 +560,14 @@ pub fn collect_menu_context() -> (
     (templates, commands, tdir, can_paste)
 }
 
-/// 検索を開始する (Everything → 内蔵の自動フォールバックは domain 側 — F-702)。
-/// 前回の検索は domain が自動キャンセルする。戻り値: job_id (結果ルーティング用)。
-pub fn start_search(
-    state: &SearchState,
-    root: std::path::PathBuf,
-    query: String,
-    everything_port: u16,
-) -> Option<u64> {
+/// フォルダの下の検索を開始し、結果のイベントに付く番号を返す。
+/// 前回の検索は domain が自動キャンセルする。
+pub fn start_search(state: &SearchState, root: PathBuf, text: &str) -> u64 {
     let opts = SearchOptions {
-        case_sensitive: false,
-        use_regex: false,
-        include_hidden: true,
+        ledger: fastfiler_domain::ledger::default_path(),
         max_results: 2000,
-        backend: "everything".into(),
-        everything_port,
-        everything_scope: true,
     };
-    state
-        .start_with_sink(
-            Arc::new(ChannelSink::new()),
-            root.to_string_lossy().to_string(),
-            query,
-            opts,
-        )
-        .ok()
+    state.start_with_sink(Arc::new(ChannelSink::new()), root, text, opts)
 }
 
 /// コピー/移動ジョブを専用スレッドで起動する (GPUI 版と同じ実行形態)。
@@ -813,18 +795,23 @@ fn fetch_icons(entries: &[Entry], known: &HashSet<String>) -> IconBytes {
             keys.insert(e.icon_key());
         }
     }
-    keys.into_iter()
-        .filter_map(|key| {
-            let bytes = if key == "/" {
-                icons::folder_icon_png(false).ok()?
-            } else if key.is_empty() {
-                icons::system_icon_png("file", false, true).ok()?
-            } else {
-                icons::system_icon_png(&format!("f.{key}"), false, true).ok()?
-            };
-            Some((key.to_string(), bytes.as_ref().clone()))
-        })
-        .collect()
+    load_icons(keys)
+}
+
+/// アイコンを読む。キーは `Entry::icon_key` の値。
+pub fn load_icons<K: AsRef<str>>(keys: impl IntoIterator<Item = K>) -> IconBytes {
+    let load = |key: K| {
+        let key = key.as_ref();
+        let bytes = if key == "/" {
+            icons::folder_icon_png(false).ok()?
+        } else if key.is_empty() {
+            icons::system_icon_png("file", false, true).ok()?
+        } else {
+            icons::system_icon_png(&format!("f.{key}"), false, true).ok()?
+        };
+        Some((key.to_string(), bytes.as_ref().clone()))
+    };
+    keys.into_iter().filter_map(load).collect()
 }
 
 #[cfg(test)]

@@ -29,6 +29,11 @@ pub enum AppMsg {
         paths: Vec<PathBuf>,
         moved: bool,
     },
+    /// フォルダを表示し、`select` があればその名前の行にカーソルを置く (検索の窓から)。
+    ShowLocation {
+        folder: PathBuf,
+        select: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +155,21 @@ fn dispatch(m: &mut AppModel, msg: AppMsg) -> Vec<Effect> {
             m.waiting_dialogs
                 .push_back((pane, Overlay::DeleteForever { paths }));
             vec![]
+        }
+        AppMsg::ShowLocation { folder, select } => {
+            let id = m.focused_pane();
+            let mut fx = Vec::new();
+            // 入力や確認の途中のペインと、ロックしたタブは動かさない
+            if m.active_tab().locked || m.panes[id].overlay.is_some() {
+                fx.extend(open_new_tab(m, folder));
+            } else {
+                fx.extend(dispatch(m, AppMsg::Pane(id, PaneMsg::SearchClose)));
+                fx.extend(navigate(&mut m.panes[id], id, folder));
+            }
+            let shown = m.focused_pane();
+            m.panes[shown].pending_cursor_name = select;
+            fx.push(Effect::ScheduleSessionSave);
+            fx
         }
         AppMsg::Focused(pmsg) => {
             let id = m.focused_pane();
@@ -586,6 +606,44 @@ mod tests {
     use crate::domain_event::DomainEvent;
     use crate::msg::PaneMsg;
     use crate::transfer::TransferOp;
+
+    #[test]
+    fn show_location_opens_the_folder_and_points_at_the_file() {
+        let show = |m: &mut AppModel| {
+            let folder = PathBuf::from("D:\\docs");
+            let select = Some("a.txt".to_string());
+            let fx = update_app(m, AppMsg::ShowLocation { folder, select });
+            let p = &m.panes[m.focused_pane()];
+            assert_eq!(p.cur_path, PathBuf::from("D:\\docs"));
+            assert_eq!(p.pending_cursor_name.as_deref(), Some("a.txt"));
+            assert!(p.search.is_none(), "検索結果が出たままだと一覧が見えない");
+            fx
+        };
+        let focused = |m: &mut AppModel, msg| update_app(m, AppMsg::Focused(msg));
+
+        let mut m = model();
+        focused(&mut m, PaneMsg::OpenSearch);
+        focused(&mut m, PaneMsg::SearchInput("x".into()));
+        focused(&mut m, PaneMsg::SearchCommit);
+        focused(&mut m, PaneMsg::SearchStarted(7));
+        let fx = show(&mut m);
+        assert_eq!(m.tabs.len(), 1);
+        assert!(fx.contains(&Effect::CancelSearch { job_id: 7 }));
+        assert!(fx.contains(&Effect::ScheduleSessionSave));
+        // 同じフォルダにいても、カーソルは移る
+        show(&mut m);
+
+        let mut m = model();
+        update_app(&mut m, AppMsg::Tab(TabMsg::ToggleLock(0)));
+        show(&mut m);
+        assert_eq!(m.tabs.len(), 2, "ロックしたタブは動かさない");
+
+        let mut m = model();
+        focused(&mut m, PaneMsg::OpenNewFolder);
+        show(&mut m);
+        assert_eq!(m.tabs.len(), 2, "入力の途中のペインは動かさない");
+        assert!(m.panes[m.tabs[0].focused].overlay.is_some());
+    }
 
     fn model() -> AppModel {
         let mut m = AppModel::new(PathBuf::from("C:\\root"));

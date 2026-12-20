@@ -30,21 +30,27 @@ pub enum DomainEvent {
         done_files: u64,
         total_files: u64,
     },
-    SearchHit {
-        job_id: u64,
-        path: String,
-        name: String,
-        is_dir: bool,
-    },
+    /// 検索で見つかった項目 (何回かに分けて届く)。
+    SearchHits { job_id: u64, hits: Vec<SearchHit> },
     SearchDone {
         job_id: u64,
+        /// 条件に合う件数 (届いた件数より多いことがある)。
         total: u64,
+        /// 上限でやめた。`total` より多いかもしれない。
+        more: bool,
         canceled: bool,
-        fallback: bool,
-        error: Option<String>,
+        /// 利用者に伝えること (台帳を使えなかった理由など)。
+        note: Option<String>,
     },
     /// 未知イベント (前方互換のため落とさず無視できる形で返す)。
     Unknown { event: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
 }
 
 pub fn parse(event: &str, payload: &Value) -> DomainEvent {
@@ -76,19 +82,27 @@ pub fn parse(event: &str, payload: &Value) -> DomainEvent {
             done_files: u("done_files"),
             total_files: u("total_files"),
         },
-        "search-hit" => DomainEvent::SearchHit {
+        "search-hits" => DomainEvent::SearchHits {
             job_id: u("job_id"),
-            path: s("path").to_string(),
-            name: s("name").to_string(),
-            is_dir: b("is_dir"),
+            hits: payload
+                .get("hits")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .map(|h| SearchHit {
+                    path: h["path"].as_str().unwrap_or_default().to_string(),
+                    name: h["name"].as_str().unwrap_or_default().to_string(),
+                    is_dir: h["is_dir"].as_bool().unwrap_or(false),
+                })
+                .collect(),
         },
         "search-done" => DomainEvent::SearchDone {
             job_id: u("job_id"),
             total: u("total"),
+            more: b("more"),
             canceled: b("canceled"),
-            fallback: b("fallback"),
-            error: payload
-                .get("error")
+            note: payload
+                .get("note")
                 .and_then(Value::as_str)
                 .map(String::from),
         },
@@ -102,6 +116,33 @@ pub fn parse(event: &str, payload: &Value) -> DomainEvent {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn parses_search_results() {
+        let hit = json!({"path": "C:\\a\\b", "name": "b", "is_dir": true});
+        assert_eq!(
+            parse("search-hits", &json!({"job_id": 3, "hits": [hit]})),
+            DomainEvent::SearchHits {
+                job_id: 3,
+                hits: vec![SearchHit {
+                    path: "C:\\a\\b".into(),
+                    name: "b".into(),
+                    is_dir: true,
+                }],
+            }
+        );
+        let done = json!({"job_id": 3, "total": 9, "more": true, "canceled": false, "note": "x"});
+        assert_eq!(
+            parse("search-done", &done),
+            DomainEvent::SearchDone {
+                job_id: 3,
+                total: 9,
+                more: true,
+                canceled: false,
+                note: Some("x".into()),
+            }
+        );
+    }
 
     #[test]
     fn parses_fs_change() {

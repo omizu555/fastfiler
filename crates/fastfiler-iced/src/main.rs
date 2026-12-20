@@ -66,25 +66,12 @@ pub fn main() -> iced::Result {
             .into_boxed_str(),
     );
     fastfiler_iced::theme::set_ui_font(font_name);
-    iced::application(app::boot, app::update, app::view)
-        .title("FastFiler (iced)")
+    // 窓を 2 つ (本体と全体検索) 扱うため daemon で動かす。窓は app::boot が開く。
+    // 本体を閉じたら終わるのは、CloseRequested → 保存 → iced::exit() の流れによる
+    iced::daemon(app::boot, app::update, app::view_window)
+        .title(app::title)
         .default_font(iced::Font::with_name(font_name))
-        .theme(app::theme)
+        .theme(app::window_theme)
         .subscription(app::subscription)
-        .exit_on_close_request(false) // 終了時セッション保存のため CloseRequested を受ける
-        .window(iced::window::Settings {
-            platform_specific: iced::window::settings::PlatformSpecific {
-                // winit 既定の IDropTarget 登録を無効化 (自前 OLE 登録と競合させない)
-                drag_and_drop: false,
-                ..Default::default()
-            },
-            // 非表示で生成し、セッションの位置・サイズを適用してから表示する
-            // (WindowOpened 側の set_mode(Windowed) と対)。可視で生成すると
-            // 未描画の黒いウィンドウが既定サイズ・画面中央に一瞬見えてから
-            // 保存位置へジャンプする (実機報告「起動時に cmd っぽい窓が見える」)
-            visible: false,
-            ..Default::default()
-        })
-        .window_size((960.0, 640.0))
         .run()
 }

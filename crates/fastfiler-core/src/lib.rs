@@ -16,6 +16,7 @@ pub mod model;
 pub mod msg;
 pub mod persist;
 pub mod scrollbar;
+pub mod search_window;
 pub mod selection;
 pub mod session;
 pub mod transfer;

@@ -17,8 +17,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 notify = "6"
 ignore = "0.4"
 regex = "1"
-ureq = { version = "2", default-features = false, features = ["json"] }
-urlencoding = "2"
+# FileDaicho の台帳 (SQLite) を読む。版は FileDaicho と揃える。hooks は検索を途中で止めるため
+rusqlite = { version = "0.40.2", default-features = false, features = ["bundled", "hooks"] }
 
 [dev-dependencies]
 tempfile = "3"

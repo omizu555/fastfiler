@@ -33,3 +33,20 @@ pub fn screen_to_client(hwnd: isize, x: i32, y: i32) -> Option<(i32, i32)> {
     let ok = unsafe { ScreenToClient(HWND(hwnd as *mut _), &mut pt) };
     ok.as_bool().then_some((pt.x, pt.y))
 }
+
+/// 最大化も最小化もしていないか (位置と大きさを覚えてよいか)。
+pub fn is_normal_size(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed};
+    let hwnd = HWND(hwnd as *mut _);
+    unsafe { !IsIconic(hwnd).as_bool() && !IsZoomed(hwnd).as_bool() }
+}
+
+/// ウィンドウがどれかの画面に重なっているか (外したモニタの位置を覚えていると、
+/// 見えない所に開いてしまう)。
+pub fn is_on_screen(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    let monitor = unsafe { MonitorFromWindow(HWND(hwnd as *mut _), MONITOR_DEFAULTTONULL) };
+    !monitor.is_invalid()
+}

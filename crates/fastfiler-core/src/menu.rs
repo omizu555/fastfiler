@@ -51,6 +51,10 @@ pub enum MenuAction {
     Properties,
     /// サブメニュー (クリックで開閉)。
     Submenu,
+    /// 入っているフォルダを開いて選択する (検索の窓)。
+    Reveal,
+    /// パスを文字としてコピーする (検索の窓)。
+    CopyPath,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -62,7 +66,7 @@ pub struct MenuItem {
 }
 
 impl MenuItem {
-    fn leaf(label: &str, action: MenuAction) -> Self {
+    pub(crate) fn leaf(label: &str, action: MenuAction) -> Self {
         Self {
             label: label.to_string(),
             action,

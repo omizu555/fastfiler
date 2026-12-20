@@ -14,9 +14,6 @@ pub struct AppSettings {
     /// テーマ名 (プリセット or ユーザーテーマ)。None なら既定 (ダーク)。
     #[serde(default)]
     pub theme: Option<String>,
-    /// Everything HTTP サーバのポート (検索連携)。
-    #[serde(default = "default_port")]
-    pub everything_port: u16,
     /// タブバーの列数 (1〜4)。並びは行優先。
     #[serde(default = "default_tab_columns")]
     pub tab_columns: u8,
@@ -41,9 +38,6 @@ pub struct AppSettings {
 fn default_true() -> bool {
     true
 }
-fn default_port() -> u16 {
-    80
-}
 fn default_tab_columns() -> u8 {
     1
 }
@@ -55,7 +49,6 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             theme: None,
-            everything_port: default_port(),
             tab_columns: default_tab_columns(),
             show_tree_button: true,
             font_size: default_font_size(),

@@ -6,13 +6,15 @@
 //! - 状態 (entries / 選択 / ソート / 列幅 / スクロール) は core の `PaneState` が所有し、
 //!   本ウィジェットは**借用して描くだけ**。入力は `ListEvent` として publish し、
 //!   解釈 (選択・活性化・ナビゲーション) は core の update に任せる。
-//! - 列構成: 名前 (残り幅を吸収) | 更新日時 | サイズ | 種類。仕切りは各列の**左端**にあり、
+//! - 列構成: 名前 (残り幅を吸収) と、その右の 3 列 (ペイン: 更新日時 | サイズ | 種類、
+//!   検索の窓: フォルダ | サイズ | 更新日時)。仕切りは各列の**左端**にあり、
 //!   右端基準で幅を逆算する (GPUI 版 pane.rs on_col_handle_drag と同一)。
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use fastfiler_core::model::{Column, Entry, SortState};
+use fastfiler_core::search_window::{self, Hit, SearchWindow};
 use iced::advanced::image::Renderer as _;
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::Quad;
@@ -136,13 +138,61 @@ struct State {
     notified_h: f32,
 }
 
+/// 行の供給元。
+#[derive(Clone, Copy)]
+enum Rows<'a> {
+    Entries(&'a [Entry]),
+    /// 検索の窓の結果 (フォルダも持つ)。
+    Hits(&'a [Hit]),
+}
+
+impl<'a> Rows<'a> {
+    fn len(&self) -> usize {
+        match self {
+            Rows::Entries(e) => e.len(),
+            Rows::Hits(h) => h.len(),
+        }
+    }
+
+    fn entry(&self, ix: usize) -> &'a Entry {
+        match self {
+            Rows::Entries(e) => &e[ix],
+            Rows::Hits(h) => &h[ix].entry,
+        }
+    }
+
+    fn cell(&self, ix: usize, col: Column) -> &'a str {
+        let e = self.entry(ix);
+        match (col, self) {
+            (Column::Name, _) => &e.name,
+            (Column::Modified, _) => &e.modified_text,
+            (Column::Size, _) => &e.size_text,
+            (Column::Type, _) => &e.kind_text,
+            (Column::Folder, Rows::Hits(h)) => &h[ix].folder,
+            (Column::Folder, Rows::Entries(_)) => "",
+        }
+    }
+}
+
+fn header_label(col: Column) -> &'static str {
+    match col {
+        Column::Name => "名前",
+        Column::Folder => "フォルダ",
+        Column::Modified => "更新日時",
+        Column::Size => "サイズ",
+        Column::Type => "種類",
+    }
+}
+
 pub struct FileList<'a, Message> {
-    entries: &'a [Entry],
+    rows: Rows<'a>,
+    /// 名前の右に並ぶ列と、その幅。
+    columns: [Column; 3],
+    col_widths: [f32; 3],
     icons: &'a HashMap<String, image::Handle>,
     cursor: Option<usize>,
     selected: &'a std::collections::BTreeSet<usize>,
     sort: SortState,
-    col_widths: [f32; 3],
     offset: f32,
     row_h: f32,
     /// 一覧の世代 (pane.load_gen)。ダブルクリック判定の同一性に使う。
@@ -151,6 +201,8 @@ pub struct FileList<'a, Message> {
     drag_active: bool,
     /// ドロップ先ハイライト行 (core drag.over から)。
     drop_highlight: Option<usize>,
+    /// 空白からのドラッグで範囲選択できるか。
+    band_select: bool,
     on_event: Box<dyn Fn(ListEvent) -> Message + 'a>,
 }
 
@@ -161,7 +213,8 @@ impl<'a, Message> FileList<'a, Message> {
         on_event: impl Fn(ListEvent) -> Message + 'a,
     ) -> Self {
         Self {
-            entries: &pane.entries,
+            rows: Rows::Entries(&pane.entries),
+            columns: [Column::Modified, Column::Size, Column::Type],
             icons,
             cursor: pane.cursor,
             selected: &pane.selected,
@@ -172,6 +225,31 @@ impl<'a, Message> FileList<'a, Message> {
             list_gen: pane.load_gen,
             drag_active: false,
             drop_highlight: None,
+            band_select: true,
+            on_event: Box::new(on_event),
+        }
+    }
+
+    /// 検索の窓の一覧 (1 行ずつ選ぶ。フォルダの列がある)。
+    pub fn search_results(
+        window: &'a SearchWindow,
+        icons: &'a HashMap<String, image::Handle>,
+        on_event: impl Fn(ListEvent) -> Message + 'a,
+    ) -> Self {
+        Self {
+            rows: Rows::Hits(&window.hits),
+            columns: search_window::COLUMNS,
+            icons,
+            cursor: window.cursor,
+            selected: &window.selected,
+            sort: window.sort,
+            col_widths: window.cols,
+            offset: window.scroll_offset,
+            row_h: window.row_h,
+            list_gen: window.generation(),
+            drag_active: false,
+            drop_highlight: None,
+            band_select: false,
             on_event: Box::new(on_event),
         }
     }
@@ -186,27 +264,27 @@ impl<'a, Message> FileList<'a, Message> {
     /// 検索結果リスト表示 (F-701): entries を差し替える。
     /// 世代も切り替えてダブルクリック判定の取り違えを防ぐ。
     pub fn entries_override(mut self, entries: &'a [Entry], generation: u64) -> Self {
-        self.entries = entries;
+        self.rows = Rows::Entries(entries);
         self.list_gen = generation;
         self
     }
 
     fn max_offset(&self, list_h: f32) -> f32 {
-        (self.entries.len() as f32 * self.row_h - list_h).max(0.0)
+        (self.rows.len() as f32 * self.row_h - list_h).max(0.0)
     }
 
     /// 一覧領域右端の縦スクロールバー。
     fn scroll_spec(&self, list: Rectangle) -> Spec {
         Spec {
             area: list,
-            content_h: self.entries.len() as f32 * self.row_h,
+            content_h: self.rows.len() as f32 * self.row_h,
             offset: self.offset,
             min_thumb: 24.0,
             hit_w: SB_HIT_W,
         }
     }
 
-    /// 各列の x 座標 (左端)。戻り値: [名前, 更新日時, サイズ, 種類] と右端。
+    /// 各列の x 座標 (左端)。戻り値: [名前, 右の 3 列] と右端。
     ///
     /// 通常は右端基準 (GPUI 版と同じ)。ウィンドウが狭く名前列が潰れる場合は
     /// 名前列の最小幅を確保して右へ押し出す (はみ出しは clip される)。
@@ -215,51 +293,35 @@ impl<'a, Message> FileList<'a, Message> {
         const NAME_MIN: f32 = 80.0;
         let right = bounds.x + bounds.width - PAD_R;
         let name_x = bounds.x + PAD_L;
-        let [dw, sw, tw] = self.col_widths;
-        let date_x = (right - tw - GAP - sw - GAP - dw).max(name_x + NAME_MIN + GAP);
-        let size_x = date_x + dw + GAP;
-        let type_x = size_x + sw + GAP;
-        ([name_x, date_x, size_x, type_x], right)
+        let [w1, w2, w3] = self.col_widths;
+        let x1 = (right - w3 - GAP - w2 - GAP - w1).max(name_x + NAME_MIN + GAP);
+        let x2 = x1 + w1 + GAP;
+        let x3 = x2 + w2 + GAP;
+        ([name_x, x1, x2, x3], right)
     }
 
     /// ヘッダ上の x 座標から仕切り (列) を判定。仕切りは各列の左端。
     fn grip_at(&self, bounds: &Rectangle, x: f32) -> Option<Column> {
-        let ([_, date_x, size_x, type_x], _) = self.col_x(bounds);
-        if (x - date_x).abs() <= GRIP {
-            Some(Column::Modified)
-        } else if (x - size_x).abs() <= GRIP {
-            Some(Column::Size)
-        } else if (x - type_x).abs() <= GRIP {
-            Some(Column::Type)
-        } else {
-            None
-        }
+        let (xs, _) = self.col_x(bounds);
+        let near = xs[1..].iter().position(|left| (x - left).abs() <= GRIP)?;
+        Some(self.columns[near])
     }
 
     /// ヘッダ上の x 座標からクリック対象の列を判定。
     fn header_col_at(&self, bounds: &Rectangle, x: f32) -> Column {
-        let ([_, date_x, size_x, type_x], _) = self.col_x(bounds);
-        if x >= type_x {
-            Column::Type
-        } else if x >= size_x {
-            Column::Size
-        } else if x >= date_x {
-            Column::Modified
-        } else {
-            Column::Name
+        let (xs, _) = self.col_x(bounds);
+        match xs[1..].iter().rposition(|left| x >= *left) {
+            Some(i) => self.columns[i],
+            None => Column::Name,
         }
     }
 
     /// ドラッグ中の仕切り位置 x から新しい列幅を逆算 (GPUI 版と同一の右端基準)。
     fn resize_width(&self, bounds: &Rectangle, col: Column, x: f32) -> f32 {
         let right = bounds.x + bounds.width - PAD_R;
-        let [dw, sw, tw] = self.col_widths;
-        match col {
-            Column::Type => right - x,
-            Column::Size => right - tw - GAP - x,
-            Column::Modified => right - tw - GAP - sw - GAP - x,
-            Column::Name => dw, // 到達しない
-        }
+        let i = self.columns.iter().position(|c| *c == col).unwrap_or(2);
+        let after: f32 = self.col_widths[i + 1..].iter().map(|w| w + GAP).sum();
+        right - after - x
     }
 
     fn list_bounds(&self, bounds: Rectangle) -> Rectangle {
@@ -278,7 +340,7 @@ impl<'a, Message> FileList<'a, Message> {
         // リスト切替等で offset が範囲外のとき、見えている行と別の行に当たる)
         let offset = self.offset.clamp(0.0, self.max_offset(list.height));
         let ix = ((pos.y - list.y + offset) / self.row_h) as usize;
-        (ix < self.entries.len()).then_some(ix)
+        (ix < self.rows.len()).then_some(ix)
     }
 }
 
@@ -397,7 +459,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileList<'_, Message> {
                     }
                     None => {
                         // 空白: 選択解除 + ラバーバンド選択の開始 (エクスプローラ準拠)
-                        state.band = Some((pos, pos));
+                        state.band = self.band_select.then_some((pos, pos));
                         state.last_band = None;
                         shell.publish((self.on_event)(ListEvent::BlankPressed));
                     }
@@ -501,7 +563,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileList<'_, Message> {
                     state.band = Some((start, now));
                     // バンドの y 範囲に交差する行を選択 (詳細リストなので x は全幅扱い)
                     let (y0, y1) = (start.y.min(now.y), start.y.max(now.y));
-                    let len = self.entries.len();
+                    let len = self.rows.len();
                     if len > 0 && y1 >= list.y {
                         let row_of = |y: f32| ((y - list.y + self.offset) / self.row_h).floor();
                         let a = row_of(y0).max(0.0) as usize;
@@ -627,7 +689,9 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileList<'_, Message> {
             a: 0.65,
             ..text_color
         };
-        let ([name_x, date_x, size_x, type_x], right) = self.col_x(&bounds);
+        let ([name_x, x1, x2, x3], right) = self.col_x(&bounds);
+        // 右の 3 列の (左端, 幅)
+        let cols = [(x1, x2 - GAP - x1), (x2, x3 - GAP - x2), (x3, right - x3)];
 
         // レイアウト幅を実幅に制限 (ソフトウェアレンダラは clip 引数を
         // 完全なマスクとして使わないため、無限幅だと列外へ実際に描かれる)
@@ -688,15 +752,15 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileList<'_, Message> {
         };
         let hy = bounds.y + HEADER_H / 2.0;
         let headers = [
-            (name_x, date_x - GAP - name_x, "名前", Column::Name),
-            (date_x, size_x - GAP - date_x, "更新日時", Column::Modified),
-            (size_x, type_x - GAP - size_x, "サイズ", Column::Size),
-            (type_x, right - type_x, "種類", Column::Type),
+            (name_x, x1 - GAP - name_x, Column::Name),
+            (cols[0].0, cols[0].1, self.columns[0]),
+            (cols[1].0, cols[1].1, self.columns[1]),
+            (cols[2].0, cols[2].1, self.columns[2]),
         ];
-        for (x, w, label, col) in headers {
+        for (x, w, col) in headers {
             renderer.fill_text(
                 cell(
-                    super::ellipsize(&format!("{label}{}", arrow(col)), w, 13.0),
+                    super::ellipsize(&format!("{}{}", header_label(col), arrow(col)), w, 13.0),
                     13.0,
                     w,
                 ),
@@ -706,7 +770,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileList<'_, Message> {
             );
         }
         // 仕切り線
-        for x in [date_x, size_x, type_x] {
+        for x in [x1, x2, x3] {
             renderer.fill_quad(
                 Quad {
                     bounds: Rectangle {
@@ -727,14 +791,14 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileList<'_, Message> {
         let offset = self.offset.clamp(0.0, self.max_offset(list.height));
         let first = (offset / self.row_h) as usize;
         let visible = (list.height / self.row_h).ceil() as usize + 1;
-        let last = (first + visible).min(self.entries.len());
+        let last = (first + visible).min(self.rows.len());
 
         for ix in first..last {
             let y = list.y + (ix as f32 * self.row_h - offset);
             // 完全に見えている行だけ文字とアイコンを描く (部分行は背景のみ —
             // ソフトウェアレンダラのはみ出しをレイアウト段階で断つ)
             let fully_visible = y >= list.y - 0.5 && y + self.row_h <= list.y + list.height + 0.5;
-            let entry = &self.entries[ix];
+            let entry = self.rows.entry(ix);
             let is_sel = self.selected.contains(&ix);
             let is_cur = self.cursor == Some(ix);
             let is_drop = self.drop_highlight == Some(ix);
@@ -808,48 +872,22 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for FileList<'_, Message> {
                     list,
                 );
             }
-            // 名前 / 更新日時 / サイズ / 種類
             let name_text_x = name_x + ICON + 6.0;
+            let name_w = x1 - GAP - name_text_x;
             renderer.fill_text(
-                cell(
-                    super::ellipsize(&entry.name, date_x - GAP - name_text_x, 14.0),
-                    14.0,
-                    date_x - GAP - name_text_x,
-                ),
+                cell(super::ellipsize(&entry.name, name_w, 14.0), 14.0, name_w),
                 Point::new(name_text_x, cy),
                 fg,
-                clip(name_text_x, date_x - GAP - name_text_x, y, self.row_h),
+                clip(name_text_x, name_w, y, self.row_h),
             );
-            renderer.fill_text(
-                cell(
-                    super::ellipsize(&entry.modified_text, size_x - GAP - date_x, 13.0),
-                    13.0,
-                    size_x - GAP - date_x,
-                ),
-                Point::new(date_x, cy),
-                fg_dim,
-                clip(date_x, size_x - GAP - date_x, y, self.row_h),
-            );
-            renderer.fill_text(
-                cell(
-                    super::ellipsize(&entry.size_text, type_x - GAP - size_x, 13.0),
-                    13.0,
-                    type_x - GAP - size_x,
-                ),
-                Point::new(size_x, cy),
-                fg_dim,
-                clip(size_x, type_x - GAP - size_x, y, self.row_h),
-            );
-            renderer.fill_text(
-                cell(
-                    super::ellipsize(&entry.kind_text, right - type_x, 13.0),
-                    13.0,
-                    right - type_x,
-                ),
-                Point::new(type_x, cy),
-                fg_dim,
-                clip(type_x, right - type_x, y, self.row_h),
-            );
+            for ((x, w), col) in cols.into_iter().zip(self.columns) {
+                renderer.fill_text(
+                    cell(super::ellipsize(self.rows.cell(ix, col), w, 13.0), 13.0, w),
+                    Point::new(x, cy),
+                    fg_dim,
+                    clip(x, w, y, self.row_h),
+                );
+            }
         }
 
         // ---- ラバーバンド矩形 (空白からの左ドラッグ中) ----

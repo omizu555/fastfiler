@@ -11,9 +11,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::RwLock;
 
+use fastfiler_win::global_hotkey::Keys;
 use iced::keyboard::{key::Named, Key, Modifiers};
 
-/// カスタマイズ可能なコマンド (GPUI 版 HotAction と同一)。
+/// カスタマイズ可能なコマンド。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HotAction {
     Open,
@@ -34,9 +35,11 @@ pub enum HotAction {
     NextPane,
     NextTab,
     PrevTab,
+    /// 検索の窓を出す。ほかのアプリを使っていても効く (`global_keys`)。
+    SearchWindow,
 }
 
-/// (設定キー名, アクション, 既定 combo) — GPUI 版と同一。
+/// (設定キー名, アクション, 既定 combo)。
 const ACTIONS: &[(&str, HotAction, &str)] = &[
     ("open", HotAction::Open, "enter"),
     ("parent", HotAction::Parent, "backspace"),
@@ -56,6 +59,7 @@ const ACTIONS: &[(&str, HotAction, &str)] = &[
     ("next-pane", HotAction::NextPane, "f6"),
     ("next-tab", HotAction::NextTab, "ctrl+tab"),
     ("prev-tab", HotAction::PrevTab, "ctrl+shift+tab"),
+    ("search-window", HotAction::SearchWindow, "ctrl+alt+f"),
 ];
 
 /// 正規化した combo → アクション。
@@ -172,15 +176,23 @@ fn load() -> HashMap<Combo, HotAction> {
     })()
     .unwrap_or_default();
 
+    build_map(&raw)
+}
+
+fn build_map(raw: &HashMap<String, String>) -> HashMap<Combo, HotAction> {
     let mut map = HashMap::new();
+    let mut unset = Vec::new();
     for (name, action, default) in ACTIONS {
-        let combo = raw.get(*name).map(|s| s.as_str()).unwrap_or(default);
         // 不正な combo (例 "ctrl+shift" — キー部分が無い) は黙って無効化せず
         // 既定のキーへフォールバックする (旧ファイルの編集ミスの救済)
-        let parsed = parse_combo(combo).or_else(|| parse_combo(default));
-        if let Some(c) = parsed {
-            map.insert(c, *action);
+        match raw.get(*name).and_then(|s| parse_combo(s)) {
+            Some(c) => _ = map.insert(c, *action),
+            None => unset.extend(parse_combo(default).map(|c| (c, *action))),
         }
+    }
+    // 既定値は空いているキーにだけ入れる。後から足した操作が、利用者の割り当てを奪わない
+    for (c, action) in unset {
+        map.entry(c).or_insert(action);
     }
     map
 }
@@ -194,6 +206,22 @@ pub fn action_for(key: &Key<&str>, m: Modifiers) -> Option<HotAction> {
         key: key_name(key)?,
     };
     MAP.read().ok()?.get(&combo).copied()
+}
+
+/// 検索の窓のキーのうち、ほかのアプリでも効くように登録するもの。`f3` のように
+/// Ctrl も Alt も無い指定は、ほかのアプリのキーを奪うので登録しない。
+pub fn global_keys() -> Option<Keys> {
+    global_keys_in(&*MAP.read().ok()?)
+}
+
+fn global_keys_in(map: &HashMap<Combo, HotAction>) -> Option<Keys> {
+    let (c, _) = map.iter().find(|(_, a)| **a == HotAction::SearchWindow)?;
+    (c.ctrl || c.alt).then(|| Keys {
+        ctrl: c.ctrl,
+        shift: c.shift,
+        alt: c.alt,
+        key: c.key.clone(),
+    })
 }
 
 /// hotkeys.json を再読込する。
@@ -243,6 +271,42 @@ mod tests {
             })
         );
         assert_eq!(parse_combo(""), None);
+    }
+
+    #[test]
+    fn only_keys_with_ctrl_or_alt_are_taken_from_other_apps() {
+        let global = |combo| {
+            let map = HashMap::from([(parse_combo(combo).unwrap(), HotAction::SearchWindow)]);
+            global_keys_in(&map).map(|k| k.key)
+        };
+        assert_eq!(global("ctrl+alt+f").as_deref(), Some("f"));
+        assert_eq!(global("alt+space").as_deref(), Some("space"));
+        assert_eq!(global("f3"), None);
+        assert_eq!(global("shift+a"), None);
+        assert_eq!(global("none"), None);
+        // 既定値は登録できる形
+        let (_, _, default) = ACTIONS
+            .iter()
+            .find(|a| a.1 == HotAction::SearchWindow)
+            .unwrap();
+        assert!(global(default).is_some());
+    }
+
+    /// 後から足した操作の既定のキーが、利用者の割り当てを奪わない。
+    #[test]
+    fn defaults_do_not_take_keys_the_user_assigned() {
+        let build = |pairs: &[(&str, &str)]| {
+            let raw = pairs.iter().map(|(a, b)| (a.to_string(), b.to_string()));
+            build_map(&raw.collect())
+        };
+        let taken = parse_combo("ctrl+alt+f").unwrap();
+        let map = build(&[("search", "Ctrl+Alt+F")]);
+        assert_eq!(map[&taken], HotAction::Search);
+        assert!(global_keys_in(&map).is_none());
+
+        let map = build(&[("search-window", "ctrl+shift"), ("copy", "ctrl+insert")]);
+        assert_eq!(map[&taken], HotAction::SearchWindow, "読めない指定は既定値");
+        assert_eq!(map.len(), ACTIONS.len());
     }
 
     #[test]

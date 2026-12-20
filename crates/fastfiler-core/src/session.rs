@@ -35,6 +35,9 @@ pub struct SessionData {
     /// 各タブのロック状態 (tabs と同じ並び)。
     #[serde(default)]
     pub locked: Vec<bool>,
+    /// 検索の窓の位置・大きさ・列幅。
+    #[serde(default)]
+    pub search_window: crate::search_window::Layout,
     pub tabs: Vec<NodeData>,
 }
 
@@ -88,6 +91,7 @@ pub fn snapshot(m: &AppModel, window: Option<[f32; 4]>, maximized: bool) -> Sess
         unc_shares: m.tree.unc_shares.clone(),
         theme: None,
         locked: m.tabs.iter().map(|t| t.locked).collect(),
+        search_window: Default::default(),
         tabs: m.tabs.iter().map(|t| node_to_data(m, t, &t.root)).collect(),
     }
 }
@@ -304,6 +308,7 @@ mod tests {
             unc_shares: vec![],
             theme: None,
             locked: vec![],
+            search_window: Default::default(),
             tabs: vec![], // タブなし (壊れたファイル)
         };
         let (m, panes) = restore(&data, PathBuf::from("C:\\fallback"));
@@ -332,6 +337,7 @@ mod tests {
             }]
         }"#;
         let parsed: SessionData = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.search_window, Default::default());
         let (m, _) = restore(&parsed, PathBuf::from("C:\\"));
         assert_eq!(m.tabs.len(), 1);
         assert!(m.tabs[0].locked);

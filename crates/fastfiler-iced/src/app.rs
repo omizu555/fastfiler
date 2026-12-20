@@ -3,6 +3,8 @@
 //! この層の仕事は「入力 → core の Msg 変換」「Effect の実行」「view の組み立て」だけ
 //! (計画書 §5.1 の薄い皮)。状態遷移のロジックは fastfiler-core に置く。
 
+mod search_window;
+
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -40,6 +42,9 @@ fn modal_input_id() -> iced::advanced::widget::Id {
 fn path_input_id() -> iced::advanced::widget::Id {
     iced::advanced::widget::Id::new("path-input")
 }
+/// 検索バーと検索の窓の入力欄に薄く出す書き方の例。
+pub const SEARCH_HINT: &str = "名前の一部、*.txt など…";
+
 fn search_input_id() -> iced::advanced::widget::Id {
     iced::advanced::widget::Id::new("search-input")
 }
@@ -82,8 +87,6 @@ pub struct App {
     pub(crate) settings: crate::settings::AppSettings,
     /// 設定画面の表示中フラグ (独立 view — GPUI 版 render_settings の反省で分離)。
     pub(crate) show_settings: bool,
-    /// ポート欄の編集バッファ (parse 成功時のみ保存 — 編集途中の強制上書き防止)。
-    pub(crate) port_input: String,
     /// インストール済みフォント一覧 (設定画面を開いたとき一度だけ列挙)。
     pub(crate) font_list: Vec<String>,
     /// フォント候補の絞り込み文字列 (設定画面)。
@@ -114,8 +117,6 @@ pub struct App {
     current_search_id: Option<u64>,
     /// 実行中ジョブが成功したら行うこと (job_id → 内容)。
     after_job: HashMap<u64, AfterJob>,
-    /// Everything ポート (Phase 6 で設定化。既定 80)。
-    everything_port: u16,
     /// Undo 履歴 (全ペイン共通・直近 20 件 — domain の実装を再利用。ADR 0006/0008)。
     undo: UndoManager,
     /// ウィンドウの論理サイズ (分割リサイズの px→比率換算とセッション保存用)。
@@ -127,8 +128,14 @@ pub struct App {
     restore_maximized: bool,
     /// セッションを保存するか (BootOptions::persist_session)。
     persist_session: bool,
-    /// メインウィンドウ Id (is_maximized 問い合わせ用)。
+    /// 本体のウィンドウ Id。
     window_id: Option<window::Id>,
+    /// 検索の窓 (開いているときだけ)。
+    search_window: Option<search_window::Open>,
+    /// 検索の窓の位置・大きさ・列幅 (閉じても覚えておく)。
+    search_layout: fastfiler_core::search_window::Layout,
+    /// 検索の窓を出すキー。ほかのアプリの使用中も効く。
+    search_hotkey: Option<fastfiler_win::global_hotkey::GlobalHotkey>,
     /// Win32 HWND (シェルメニュー / OLE 用。WindowOpened 後に確定)。
     hwnd: Option<isize>,
     /// DPI スケール (OLE ドロップの物理→論理座標変換用)。
@@ -143,12 +150,8 @@ pub struct App {
     ole_right_latch: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// セッション保存のデバウンス世代 (800ms)。
     save_seq: u64,
-    /// 全画面再描画の世代カウンタ (省メモリ = tiny-skia の差分描画は damage
-    /// 領域の取りこぼしが多発するため、描画のたびに背景色を不可視量で
-    /// 揺らして常に全画面パスへ落とす — theme() が読み書きする)。
-    /// 交互 (2 周期) だとダブル/トリプルバッファの「N フレーム前」と同色になる
-    /// 瞬間が生じて 1 拍残像が見えるため、単調カウンタで周期を潰す。
-    redraw_tick: std::cell::Cell<u32>,
+    /// 本体の窓の描き直し (検索の窓は `Open` が持つ)。
+    shake: Shake,
     /// B-2 用: 合成一覧の件数 (FASTFILER_SYNTH=n)。
     synth: Option<usize>,
     bench: Option<Bench>,
@@ -172,8 +175,22 @@ pub enum Msg {
     /// 複数行モーダルの確定 — Content の全文を core へ同期してから ModalCommit
     /// (編集中は同期しないため、確定はこの 2 段メッセージを使う)。
     ModalEditorCommit,
+    /// 本体の窓のキー (入力欄などが使わなかったもの)。
     Key(keyboard::Event),
-    Window(window::Event),
+    /// どれかの窓のキー。`captured` は入力欄が使ったもの。
+    WindowKey {
+        window: window::Id,
+        event: keyboard::Event,
+        captured: bool,
+    },
+    Window(window::Id, window::Event),
+    /// マウスの戻る / 進むボタン。
+    MouseNav {
+        window: window::Id,
+        back: bool,
+    },
+    OpenSearchWindow,
+    SearchWindow(window::Id, search_window::Event),
     /// domain イベント (watcher / ジョブ)。
     Domain(String, serde_json::Value),
     DirLoaded {
@@ -198,13 +215,13 @@ pub enum Msg {
     FooterRightClicked(PaneId),
     GotScale(f32),
     /// マウスボタン解放のグローバル監視 (FileList 外リリースでの drag 残置防止)。
-    GlobalMouseUp,
+    GlobalMouseUp(window::Id),
     /// 検索欄への貼り付け (クリップボード読取の返し — KeyPressed の
     /// Ctrl+V 取りこぼし救済経路。詳細は KeyPressed ハンドラのコメント)。
     SearchPaste(Option<String>),
     Frame(Instant),
-    /// 省メモリの残像対策: 入力イベントで theme 再評価を駆動するだけの no-op。
-    RedrawPing,
+    /// 省メモリの残像対策: マウスが動いた窓を描き直すだけ (`Shake` を参照)。
+    RedrawPing(window::Id),
     AutoClose,
 }
 
@@ -236,7 +253,64 @@ impl BootOptions {
 }
 
 pub fn boot() -> (App, Task<Msg>) {
-    boot_with(BootOptions::from_env())
+    let (mut app, load) = boot_with(BootOptions::from_env());
+    let (id, open) = window::open(main_window_settings());
+    app.window_id = Some(id);
+    let hotkey = app.register_search_hotkey();
+    (
+        app,
+        Task::batch([open.map(Msg::WindowOpened), load, hotkey]),
+    )
+}
+
+/// winit 既定のファイルドロップの受け取りを切る (本体は自前の OLE 登録を使う)。
+fn no_file_drop() -> window::settings::PlatformSpecific {
+    window::settings::PlatformSpecific {
+        drag_and_drop: false,
+        ..Default::default()
+    }
+}
+
+/// 本体の窓の作り方。
+fn main_window_settings() -> window::Settings {
+    window::Settings {
+        size: Size::new(960.0, 640.0),
+        platform_specific: no_file_drop(),
+        // 非表示で生成し、セッションの位置・サイズを適用してから表示する
+        // (WindowOpened 側の set_mode(Windowed) と対)。可視で生成すると
+        // 未描画の黒いウィンドウが既定サイズ・画面中央に一瞬見えてから
+        // 保存位置へジャンプする (実機報告「起動時に cmd っぽい窓が見える」)
+        visible: false,
+        // 終了時セッション保存のため CloseRequested を受ける
+        exit_on_close_request: false,
+        ..Default::default()
+    }
+}
+
+pub fn title(app: &App, window: window::Id) -> String {
+    match &app.search_window {
+        Some(open) if open.id == window => "FastFiler 検索".into(),
+        _ => "FastFiler (iced)".into(),
+    }
+}
+
+/// 窓のテーマ (main.rs の .theme() から、メッセージを処理するたびに呼ばれる)。
+pub fn window_theme(app: &App, window: window::Id) -> iced::Theme {
+    if app.settings.renderer.as_deref() == Some("gpu") {
+        return app.theme.to_iced();
+    }
+    match &app.search_window {
+        Some(open) if open.id == window => open.shake.apply(&app.theme),
+        _ => app.shake.apply(&app.theme),
+    }
+}
+
+pub fn view_window(app: &App, window: window::Id) -> Element<'_, Msg> {
+    match &app.search_window {
+        Some(open) if open.id == window => app.view_search_window(open),
+        _ if app.window_id == Some(window) => view(app),
+        _ => column![].into(), // 閉じる途中の窓
+    }
 }
 
 pub fn boot_with(opts: BootOptions) -> (App, Task<Msg>) {
@@ -281,7 +355,6 @@ pub fn boot_with(opts: BootOptions) -> (App, Task<Msg>) {
     crate::theme::set_style_by_name(cfg.style.as_deref());
     let mut app = App {
         theme: crate::theme::by_name(cfg.theme.as_deref()),
-        port_input: cfg.everything_port.to_string(),
         font_list: Vec::new(),
         font_filter: String::new(),
         settings: cfg.clone(),
@@ -297,7 +370,6 @@ pub fn boot_with(opts: BootOptions) -> (App, Task<Msg>) {
         search_owner: HashMap::new(),
         current_search_id: None,
         after_job: HashMap::new(),
-        everything_port: cfg.everything_port,
         undo: UndoManager::new(),
         window_size: Size::new(960.0, 640.0),
         window_pos: None,
@@ -305,12 +377,15 @@ pub fn boot_with(opts: BootOptions) -> (App, Task<Msg>) {
         restore_maximized,
         persist_session,
         window_id: None,
+        search_window: None,
+        search_layout: session.map(|s| s.search_window).unwrap_or_default(),
+        search_hotkey: None,
         hwnd: None,
         scale_factor: 1.0,
         ole_snapshot: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         ole_right_latch: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         save_seq: 0,
-        redraw_tick: std::cell::Cell::new(0),
+        shake: Shake::default(),
         synth,
         bench,
     };
@@ -376,6 +451,15 @@ fn overlay_input_kind(
 }
 
 pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
+    let moved_in = match &msg {
+        Msg::RedrawPing(window) => Some(*window),
+        _ => None,
+    };
+    app.shake
+        .note(moved_in.is_some_and(|w| app.window_id != Some(w)));
+    if let Some(open) = &app.search_window {
+        open.shake.note(moved_in.is_some_and(|w| open.id != w));
+    }
     match msg {
         Msg::List(pane, ev) => {
             let pane_msg = match ev {
@@ -474,6 +558,9 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             if event == "ole:drop" {
                 return app.handle_ole_drop(&payload);
             }
+            if event == search_window::HOTKEY_EVENT {
+                return app.open_search_window();
+            }
             let ev = domain_event::parse(&event, &payload);
             match &ev {
                 domain_event::DomainEvent::FsChange { .. } => {
@@ -511,7 +598,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
                     };
                     Task::batch([follow_up, route])
                 }
-                domain_event::DomainEvent::SearchHit { job_id, .. } => {
+                domain_event::DomainEvent::SearchHits { job_id, .. } => {
                     match app.search_owner.get(job_id).copied() {
                         Some(id) => app.apply(AppMsg::Pane(id, PaneMsg::Domain(ev))),
                         None => Task::none(),
@@ -606,7 +693,38 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
                 operation::move_cursor_to_end(search_input_id()),
             ])
         }
-        Msg::Window(ev) => {
+        Msg::WindowKey {
+            window,
+            event,
+            captured,
+        } => {
+            if app.window_id == Some(window) {
+                if captured {
+                    Task::none()
+                } else {
+                    update(app, Msg::Key(event))
+                }
+            } else {
+                app.on_search_key(event, captured)
+            }
+        }
+        Msg::MouseNav { window, back } => {
+            if app.window_id != Some(window) {
+                return Task::none();
+            }
+            app.apply(AppMsg::Focused(if back {
+                PaneMsg::GoBack
+            } else {
+                PaneMsg::GoForward
+            }))
+        }
+        Msg::OpenSearchWindow => app.open_search_window(),
+        Msg::SearchWindow(id, event) => app.on_search_event(id, event),
+        Msg::Window(id, ev) if app.search_window.as_ref().is_some_and(|w| w.id == id) => {
+            app.on_search_os_event(ev)
+        }
+        Msg::Window(id, _) if app.window_id != Some(id) => Task::none(),
+        Msg::Window(_, ev) => {
             match ev {
                 // フォーカス喪失中に修飾キーを離すと ModifiersChanged が届かず
                 // stale になる (Alt+Tab 復帰後の誤 Ctrl+クリック) ため、境界でリセット
@@ -675,7 +793,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             app.refresh_ole_snapshot();
             Task::none()
         }
-        Msg::GlobalMouseUp => {
+        Msg::GlobalMouseUp(window) => {
             // FileList の bounds 外 (ヘッダ/フッタ/タブバー等) でのリリース:
             // どのペインも DragDropped を出さないため、ここで確実に破棄する。
             // 正当なドロップは widget が先に処理済み (drag は既に None) なので無害
@@ -683,7 +801,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
                 let fx = update_app(&mut app.model, AppMsg::Drag(DragMsg::Cancel));
                 debug_assert!(fx.is_empty(), "DragMsg::Cancel は Effect を返さない前提");
             }
-            Task::none()
+            app.after_search_click(window)
         }
         Msg::GotHwnd(h) => {
             if let Some((hwnd, scale)) = h {
@@ -712,9 +830,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
             result,
             icons,
         } => {
-            for (key, bytes) in icons {
-                app.icons.insert(key, image::Handle::from_bytes(bytes));
-            }
+            app.add_icons(icons);
             if let Some(b) = &mut app.bench {
                 if b.loaded_at.is_none() {
                     b.loaded_at = Some(Instant::now());
@@ -755,7 +871,7 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
                 "元に戻す操作はありません".into(),
             ))),
         },
-        Msg::RedrawPing => Task::none(),
+        Msg::RedrawPing(_) => Task::none(),
         Msg::Frame(now) => {
             // ベンチ: Loaded 後の最初の描画フレームで計測を打ち切る
             if let Some(b) = &mut app.bench {
@@ -790,6 +906,12 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
 }
 
 impl App {
+    fn add_icons(&mut self, icons: IconBytes) {
+        for (key, bytes) in icons {
+            self.icons.insert(key, image::Handle::from_bytes(bytes));
+        }
+    }
+
     /// core の update を呼び、返った Effect を Task に変換する。
     /// 右クリックメニューを開く定型 (文脈採取 + OpenMenu 発行)。
     /// at が負の sentinel のときは ContextMenu が実カーソル位置で開く。
@@ -1176,7 +1298,8 @@ impl App {
         if !maximized {
             self.saved_bounds = bounds;
         }
-        let data = fastfiler_core::session::snapshot(&self.model, bounds, maximized);
+        let mut data = fastfiler_core::session::snapshot(&self.model, bounds, maximized);
+        data.search_window = self.search_layout.clone();
         fastfiler_core::session::save(&data);
     }
 
@@ -1356,18 +1479,15 @@ impl App {
                     effects::spawn_virtual_paste(&self.jobs, job_id, dest, entries);
                 }
                 Effect::StartSearch { pane, root, query } => {
-                    if let Some(job_id) =
-                        effects::start_search(&self.search, root, query, self.everything_port)
-                    {
-                        self.search_owner.insert(job_id, pane);
-                        self.current_search_id = Some(job_id);
-                        // job_id を core に確定させる (旧検索の遅延イベント混入ガード)。
-                        // 同期に反映したいので update_app を直接回す (Effect は出ない)
-                        let _ = update_app(
-                            &mut self.model,
-                            AppMsg::Pane(pane, PaneMsg::SearchStarted(job_id)),
-                        );
-                    }
+                    let job_id = effects::start_search(&self.search, root, &query);
+                    self.search_owner.insert(job_id, pane);
+                    self.current_search_id = Some(job_id);
+                    // job_id を core に確定させる (旧検索の遅延イベント混入ガード)。
+                    // 同期に反映したいので update_app を直接回す (Effect は出ない)
+                    let _ = update_app(
+                        &mut self.model,
+                        AppMsg::Pane(pane, PaneMsg::SearchStarted(job_id)),
+                    );
                 }
                 Effect::ShowShellMenu { paths } => {
                     if let Some(hwnd) = self.hwnd {
@@ -1430,6 +1550,9 @@ fn handle_settings(app: &mut App, msg: SettingsMsg) -> Task<Msg> {
             for p in app.model.panes.values_mut() {
                 p.row_h = row_h;
             }
+            if let Some(open) = &mut app.search_window {
+                open.state.row_h = row_h;
+            }
             return app.bump_save_seq();
         }
         SettingsMsg::SetFontFamily(name) => {
@@ -1437,17 +1560,6 @@ fn handle_settings(app: &mut App, msg: SettingsMsg) -> Task<Msg> {
         }
         SettingsMsg::SetFontFilter(v) => {
             app.font_filter = v;
-        }
-        SettingsMsg::SetPort(v) => {
-            // 編集バッファに保持し、有効な数値のときだけ保存する
-            // (空欄や途中入力で保存値を上書きしない)
-            if v.is_empty() || v.chars().all(|c| c.is_ascii_digit()) {
-                app.port_input = v.clone();
-            }
-            if let Ok(port) = v.trim().parse::<u16>() {
-                app.settings = settings::update(|s| s.everything_port = port);
-                app.everything_port = port;
-            }
         }
         SettingsMsg::SetRenderer(label) => {
             // 既定 = 省メモリ (None)。GPU は明示選択
@@ -1466,11 +1578,10 @@ fn handle_settings(app: &mut App, msg: SettingsMsg) -> Task<Msg> {
         }
         SettingsMsg::ReloadHotkeys => {
             crate::hotkeys::reload();
-            let id = app.model.focused_pane();
-            return app.apply(AppMsg::Pane(
-                id,
-                PaneMsg::StatusMsg("ホットキーを再読み込みしました".into()),
-            ));
+            let done = PaneMsg::StatusMsg("ホットキーを再読み込みしました".into());
+            let done = app.apply(AppMsg::Focused(done));
+            // キーを登録できなければ、その知らせが上書きする
+            return Task::batch([done, app.register_search_hotkey()]);
         }
         SettingsMsg::OpenHotkeysFile => {
             if let Some(p) = crate::hotkeys::config_path() {
@@ -1522,6 +1633,7 @@ fn key_to_msg(key: &Key, m: keyboard::Modifiers) -> Option<Msg> {
             HotAction::NextPane => tab(TabMsg::CycleFocus),
             HotAction::NextTab => tab(TabMsg::Next),
             HotAction::PrevTab => tab(TabMsg::Prev),
+            HotAction::SearchWindow => Some(Msg::OpenSearchWindow),
         };
     }
     // 移動系と Esc は固定 (GPUI 版と同じ — Shift は範囲選択拡張)
@@ -1665,56 +1777,79 @@ pub fn ole_hit_for_test(app: &App, x: f32, y: f32) -> Option<PaneId> {
         .map(|(id, _, _)| *id)
 }
 
-/// iced application のテーマ (main.rs の .theme() から呼ばれる)。
+/// 省メモリ描画 (tiny-skia) で、窓の全体を描き直させるための背景の揺らし (窓ごと)。
 ///
-/// 省メモリ (tiny-skia) では背景色を描画のたびに人間には識別不能な量
-/// (1〜2×1e-5) だけ交互に揺らす。compositor は「背景色が前フレームと同一の
-/// ときだけ差分描画」するため、これで常に全画面パスに落ちる —
+/// 背景色を人間には識別不能な量 (1〜2×1e-5) だけ変える。compositor は「背景色が
+/// 前フレームと同一のときだけ差分描画」するため、これで全画面パスに落ちる —
 /// 差分描画の damage 取りこぼし (タブ切替/階層移動後の文字化け、フッタや
 /// コンボボックスの残像) を根絶する。描画はイベント時にしか走らないので、
-/// アイドル時のコストは増えない。GPU モードは通常どおり。
-pub fn theme(app: &App) -> iced::Theme {
-    if app.settings.renderer.as_deref() == Some("gpu") {
-        return app.theme.to_iced();
+/// アイドル時のコストは増えない。
+#[derive(Default)]
+struct Shake {
+    tick: std::cell::Cell<u32>,
+    /// 前に描いてから届いたものが、ほかの窓でのマウスの動きだけか (何も届いていなければ None)。
+    only_elsewhere: std::cell::Cell<Option<bool>>,
+}
+
+impl Shake {
+    fn note(&self, elsewhere: bool) {
+        let so_far = self.only_elsewhere.get().unwrap_or(true);
+        self.only_elsewhere.set(Some(so_far && elsewhere));
     }
-    let n = app.redraw_tick.get();
-    app.redraw_tick.set(n.wrapping_add(1));
-    let mut t = app.theme.clone();
-    // 17 周期 (素数) × 2e-6 ≈ 最大 3.4e-5 — 8bit 色の 1/115 で視覚上は不変。
-    // どのバッファ枚数 (2/3/4) とも周期が一致しないため常に「前回と違う背景」になる。
-    // 純白テーマ (r=1.0) では加算が clamp で消えて揺らぎが死ぬため、
-    // 明るい側は減算方向に揺らす (r=0.0 の黒側は従来どおり加算)
-    let d = (n % 17 + 1) as f32 * 2e-6;
-    t.pane_bg.r = if t.pane_bg.r > 0.5 {
-        t.pane_bg.r - d
-    } else {
-        t.pane_bg.r + d
-    };
-    t.to_iced()
+
+    /// 今回の背景。ほかの窓でマウスが動いただけなら、前回と同じ (= 描き直さない)。
+    fn apply(&self, theme: &crate::theme::Theme) -> iced::Theme {
+        if self.only_elsewhere.take() != Some(true) {
+            self.tick.set(self.tick.get().wrapping_add(1));
+        }
+        let mut t = theme.clone();
+        // 17 周期 (素数) × 2e-6 ≈ 最大 3.4e-5 — 8bit 色の 1/115 で視覚上は不変。
+        // どのバッファ枚数 (2/3/4) とも周期が一致しないため常に「前回と違う背景」になる。
+        // 純白テーマ (r=1.0) では加算が clamp で消えて揺らぎが死ぬため、
+        // 明るい側は減算方向に揺らす (r=0.0 の黒側は従来どおり加算)
+        let d = (self.tick.get() % 17 + 1) as f32 * 2e-6;
+        t.pane_bg.r += if t.pane_bg.r > 0.5 { -d } else { d };
+        t.to_iced()
+    }
 }
 
 pub fn subscription(app: &App) -> Subscription<Msg> {
     let mut subs = vec![
-        keyboard::listen().map(Msg::Key),
-        window::events().map(|(_id, ev)| Msg::Window(ev)),
-        iced::event::listen_with(|ev, _status, _id| match ev {
+        iced::event::listen_with(|ev, status, window| {
+            let Event::Keyboard(event) = ev else {
+                return None;
+            };
+            let captured = status == iced::event::Status::Captured;
+            // 入力欄は Esc を使う (フォーカスを外す) が、検索の窓は閉じたい
+            let esc = matches!(
+                &event,
+                keyboard::Event::KeyPressed {
+                    key: Key::Named(Named::Escape),
+                    ..
+                }
+            );
+            (!captured || esc).then_some(Msg::WindowKey {
+                window,
+                event,
+                captured,
+            })
+        }),
+        window::events().map(|(id, ev)| Msg::Window(id, ev)),
+        iced::event::listen_with(|ev, _status, window| match ev {
             Event::Mouse(mouse::Event::ButtonReleased(
                 mouse::Button::Left | mouse::Button::Right,
-            )) => Some(Msg::GlobalMouseUp),
+            )) => Some(Msg::GlobalMouseUp(window)),
             _ => None,
         }),
-        window::open_events().map(Msg::WindowOpened),
         // domain (watcher / ジョブ) イベント: アプリ単一チャネルの受信端
         Subscription::run(domain_events).map(|(e, p)| Msg::Domain(e, p)),
         // マウス第 4/5 ボタン = 戻る/進む (F-303。ウィンドウ全域で有効)
-        iced::event::listen_with(|event, _status, _id| match event {
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Back)) => {
-                Some(Msg::Core(AppMsg::Focused(PaneMsg::GoBack)))
-            }
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Forward)) => {
-                Some(Msg::Core(AppMsg::Focused(PaneMsg::GoForward)))
-            }
-            _ => None,
+        iced::event::listen_with(|event, _status, window| {
+            let Event::Mouse(mouse::Event::ButtonPressed(button)) = event else {
+                return None;
+            };
+            let back = button == mouse::Button::Back;
+            (back || button == mouse::Button::Forward).then_some(Msg::MouseNav { window, back })
         }),
     ];
     if app.bench.is_some() {
@@ -1728,9 +1863,9 @@ pub fn subscription(app: &App) -> Subscription<Msg> {
     // ※ window::frames() 方式は Msg→再描画→frames の自走ループで
     //   アイドルでも 1 コア食い続けるため使わない — 実測済み)
     if app.settings.renderer.as_deref() != Some("gpu") {
-        subs.push(iced::event::listen_with(|ev, _status, _id| match ev {
+        subs.push(iced::event::listen_with(|ev, _status, window| match ev {
             Event::Mouse(mouse::Event::WheelScrolled { .. })
-            | Event::Mouse(mouse::Event::CursorMoved { .. }) => Some(Msg::RedrawPing),
+            | Event::Mouse(mouse::Event::CursorMoved { .. }) => Some(Msg::RedrawPing(window)),
             _ => None,
         }));
     }
@@ -1745,13 +1880,8 @@ fn domain_events() -> impl iced::futures::Stream<Item = (String, serde_json::Val
 pub fn view(app: &App) -> Element<'_, Msg> {
     // 設定画面 (独立 view — F-1101)
     if app.show_settings {
-        return settings_view::view(
-            &app.settings,
-            &app.port_input,
-            &app.font_list,
-            &app.font_filter,
-        )
-        .map(Msg::Settings);
+        return settings_view::view(&app.settings, &app.font_list, &app.font_filter)
+            .map(Msg::Settings);
     }
     // ---- 縦タブバー (左) ----
     let tabs: Vec<TabItem> = (0..app.model.tabs.len())
@@ -2231,7 +2361,7 @@ fn pane_view(app: &App, id: PaneId, multi: bool) -> Element<'_, Msg> {
             text("").size(12).into()
         };
         row![
-            text_input("検索 (Everything / 内蔵)…", &sui.query)
+            text_input(SEARCH_HINT, &sui.query)
                 .id(search_input_id())
                 .on_input(move |v| Msg::Core(AppMsg::Pane(id, PaneMsg::SearchInput(v))))
                 .on_submit(Msg::Core(AppMsg::Pane(id, PaneMsg::SearchCommit)))
@@ -2285,8 +2415,8 @@ fn pane_view(app: &App, id: PaneId, multi: bool) -> Element<'_, Msg> {
             "読み込み中…".to_string()
         } else if let Some(e) = &p.load_error {
             format!("エラー: {e}")
-        } else if let Some(m) = &p.status_msg {
-            m.clone()
+        } else if let Some(m) = p.footer_note() {
+            m.to_string()
         } else {
             one_line = true;
             p.footer_summary()

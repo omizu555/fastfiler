@@ -900,7 +900,7 @@ fn search_shortcut_opens_search_bar() {
     };
     let search_bar_visible = |app: &App| {
         let mut ui = simulator(app::view(app));
-        ui.find("検索 (Everything / 内蔵)…").is_ok()
+        ui.find(app::SEARCH_HINT).is_ok()
     };
 
     // 既定 (ファイルなし → 自動生成): Ctrl+F で検索バーが開く

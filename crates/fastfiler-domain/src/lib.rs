@@ -5,7 +5,7 @@
 //!  - `fs` / `file_ops` / `file_jobs` / `watcher`: ファイルシステム操作
 //!  - `trash`: ごみ箱への削除と復元
 //!  - `name_order`: 名前の並び順 (エクスプローラーと同じ自然順)
-//!  - `search` / `everything`: 検索 (内蔵 + Everything HTTP)
+//!  - `query`: 検索の言葉 / `ledger`: FileDaicho の台帳を読む / `search`: フォルダの下の検索
 //!  - `shell` / `shell_assoc` / `win_clipboard` / `virtual_files` / `icons`: Windows シェル統合
 //!  - `templates` / `user_commands`: 新規ファイルテンプレートとユーザーコマンド
 //!  - `undo`: in-memory Undo スタック (ADR 0006/0008)
@@ -20,16 +20,17 @@ pub mod ascii_tree;
 mod copy_tree;
 pub mod error;
 pub mod events;
-pub mod everything;
 pub mod file_jobs;
 pub mod file_ops;
 pub mod fs;
 #[cfg(windows)]
 pub mod hdrop;
 pub mod icons;
+pub mod ledger;
 pub mod name_order;
 pub mod ole_dnd;
 pub mod path_util;
+pub mod query;
 pub mod search;
 pub mod shell;
 pub mod shell_assoc;

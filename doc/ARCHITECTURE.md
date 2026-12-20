@@ -14,14 +14,18 @@ fastfiler/
 ├── crates/
 │   ├── fastfiler-domain/       OS / GUI 非依存のロジック (lib) — floem 時代から無改造
 │   │   └── src/                fs / file_ops / file_jobs / trash / watcher / search /
-│   │                           shell / icons / win_clipboard / ole_dnd / undo ほか
+│   │                           shell / icons / win_clipboard / ole_dnd / undo /
+│   │                           query (検索の言葉) / ledger (FileDaicho の台帳を読む) ほか
 │   ├── fastfiler-core/         状態遷移 (Elm 型 update、I/O なし、単体テスト対象)
-│   ├── fastfiler-win/          Win32 相互運用 (OLE D&D / フォント列挙 / 多重起動)
+│   ├── fastfiler-win/          Win32 相互運用 (OLE D&D / フォント列挙 / 多重起動 /
+│   │                           どのアプリからでも効くキー)
 │   └── fastfiler-iced/         iced GUI (bin 名 fastfiler)
 │       └── src/
 │           ├── main.rs         エントリ。キーバインド登録 / セッション復元 / 窓生成
 │           ├── app.rs          FastFilerApp (ルート Entity)。タブ / BSP ツリー /
 │           │                   リサイズ / セッション保存 / ツリー連携 / 設定画面
+│           ├── app/search_window.rs  検索の窓 (2 つ目の窓) の画面と実行。状態は core の
+│           │                   search_window
 │           ├── pane.rs         PaneView (1 ペイン)。一覧 / 選択 / 操作 / モーダル /
 │           │                   右クリックメニュー / D&D / 検索 / Undo / watcher 連携
 │           ├── tree.rs         ワークスペースツリー (ドライブ起点 / 遅延展開 / UNC)

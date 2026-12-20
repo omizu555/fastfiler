@@ -62,7 +62,7 @@
 
 | # | 名前 | 採否 | 根拠 |
 |---|---|---|---|
-| 19 | USN ジャーナル監視 | ❌ | Everything HTTP API 連携で代替 (本セッションで確定) |
+| 19 | USN ジャーナル監視 | ❌ | 別ツール FileDaicho が担い、FastFiler はその台帳を読む ([ADR 0014](./adr/0014-search-reads-filedaicho-ledger.md)) |
 | 20 | ネイティブ IContextMenu 統合 | ✅ | 実装済 — **Shift+右クリック限定** ([ADR 0007](./adr/0007-shell-context-menu-shift-only.md)) |
 | 21 | OLE D&D Effect (Move / Copy) 細粒度制御 | ✅ | 実装済 (Ctrl=コピー / Shift=移動 / 右ボタンメニュー) |
 | 22 | パフォーマンス計測パネル | ✅ | 採用予定 |

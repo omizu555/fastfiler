@@ -27,6 +27,19 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
+/// 3 桁ごとに区切った数。
+pub fn with_commas(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// unix 秒 → ローカル時刻 `YYYY/MM/DD HH:MM`。0 以下・変換不能は空欄。
 pub fn format_modified(unix: i64) -> String {
     if unix <= 0 {
@@ -62,6 +75,12 @@ mod tests {
         assert_eq!(human_size(1536), "1.5 KB");
         assert_eq!(human_size(1024 * 1024), "1.0 MB");
         assert!(human_size(u64::MAX).ends_with("TB"));
+    }
+
+    #[test]
+    fn commas_every_three_digits() {
+        let got = [0, 999, 1000, 34_567, 6_790_000].map(with_commas);
+        assert_eq!(got, ["0", "999", "1,000", "34,567", "6,790,000"]);
     }
 
     #[test]

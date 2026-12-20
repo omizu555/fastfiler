@@ -12,6 +12,18 @@ pub const PAGE_REPEAT_DELAY_MS: u64 = 400;
 /// リピート間隔 (ms)。
 pub const PAGE_REPEAT_INTERVAL_MS: u64 = 50;
 
+/// 高さ `row_h` の行 (上端 `top`) が見えるようにしたスクロール量。見えていれば変えない。
+pub fn offset_showing(top: f32, row_h: f32, viewport_h: f32, offset: f32) -> f32 {
+    let bottom = top + row_h;
+    if top < offset {
+        top
+    } else if viewport_h > 0.0 && bottom > offset + viewport_h {
+        bottom - viewport_h
+    } else {
+        offset
+    }
+}
+
 /// 縦スクロールバーの幾何 (y 方向のみ。x のヒットテストは GUI 層)。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScrollGeom {
