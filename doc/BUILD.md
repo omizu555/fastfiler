@@ -90,9 +90,9 @@ crates/fastfiler-iced     GUI バイナリ (これをビルドする。bin 名 f
 
 | 項目 | 値 |
 |---|---|
-| バージョン | `crates/fastfiler-iced/Cargo.toml` の `version` |
+| バージョン | タグとリリースの名前 (`X.Y.Z`) |
 | プラットフォーム | Windows 10 / 11 (x64) のみ |
-| 配布形式 | 単一実行ファイル `fastfiler.exe` + ドキュメント (ZIP) |
+| 配布形式 | 単一実行ファイル `fastfiler.exe` (ZIP) |
 | ランタイム依存 | なし (WebView2 不要) |
 
 ### リリース前チェックリスト
@@ -120,31 +120,33 @@ crates/fastfiler-iced     GUI バイナリ (これをビルドする。bin 名 f
 
 ### ビルドと梱包
 
-```powershell
-cargo build -p fastfiler-iced --release
+配布するのは `fastfiler.exe` だけを入れた `fastfiler.zip`。普通にビルドすると、依存クレートの場所
+(`C:\Users\<ユーザー名>\.cargo\...`) が実行ファイルに入るので、置き換えてからビルドする。
 
-# ZIP 構成
-fastfiler-<version>-win-x64/
-├ fastfiler.exe
-├ README.md
-└ doc/USAGE.md
+```powershell
+$u = $env:USERPROFILE
+# 後に書いたものが優先されるので、広い範囲を先に置く
+$env:CARGO_ENCODED_RUSTFLAGS = @(
+    "--remap-path-prefix=$u=~"
+    "--remap-path-prefix=$u\.cargo=cargo"
+    "--remap-path-prefix=$u\.rustup=rustup"
+    "--remap-path-prefix=$PWD=src"
+) -join [char]0x1f
+cargo build --locked -p fastfiler-iced --release
+$env:CARGO_ENCODED_RUSTFLAGS = $null
+
+# 何も出なければよい
+Select-String -Path target\release\fastfiler.exe -Pattern $env:USERNAME -SimpleMatch -List
+Compress-Archive -Path target\release\fastfiler.exe -DestinationPath fastfiler.zip
 ```
 
-```powershell
-$v = "x.y.z"
-$dir = "fastfiler-$v-win-x64"
-mkdir $dir; mkdir $dir\doc
-copy target\release\fastfiler.exe $dir\
-copy README.md $dir\
-copy doc\USAGE.md $dir\doc\
-Compress-Archive -Path $dir -DestinationPath "$dir.zip"
-```
+### タグとリリース
 
-### タグ付け
+タグは版の番号だけ (`0.2.9`)。`Cargo.toml` の `version` は変えていない。
 
 ```powershell
-git tag -a gpui-vX.Y.Z -m "FastFiler GPUI vX.Y.Z"
-git push origin gpui-vX.Y.Z   # 任意
+git push origin main
+gh release create X.Y.Z fastfiler.zip --target main --title X.Y.Z --notes-file notes.md
 ```
 
 ### 既知の制限 (リリースノートに記載)
