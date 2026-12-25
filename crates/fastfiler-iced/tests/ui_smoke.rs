@@ -9,6 +9,7 @@
 
 use fastfiler_core::update_app::{AppMsg, DragMsg};
 use fastfiler_iced::app::{self, App, Msg};
+use fastfiler_iced::settings::{self, AppSettings};
 use fastfiler_iced::settings_view::SettingsMsg;
 use iced_test::simulator;
 
@@ -851,12 +852,14 @@ fn opdone_reload_absorbs_watcher_debounce() {
     );
 }
 
-/// 設定の置き場所 (APPDATA) を一時フォルダに替え、使用中の hotkeys.json に触れない。
+/// 設定の置き場所 (APPDATA) を一時フォルダに替え、使用中の設定に触れない。設定は
+/// プロセスで 1 回しか読まないので、先のテストが読んだ中身も既定に替える。
 /// 手放すと (panic 含む) 元に戻す — 残すと後続テストが変えたキーのまま走る。
 /// `exclusive()` を持っている間だけ使う。
 struct OwnSettings {
     dir: tempfile::TempDir,
     appdata: Option<std::ffi::OsString>,
+    loaded: AppSettings,
 }
 
 impl OwnSettings {
@@ -866,7 +869,13 @@ impl OwnSettings {
         let appdata = std::env::var_os("APPDATA");
         // SAFETY: exclusive() 保持中 (他テストは起動も env 参照もしていない)
         unsafe { std::env::set_var("APPDATA", dir.path()) };
-        Self { dir, appdata }
+        let loaded = settings::get();
+        settings::update_in_memory(|s| *s = AppSettings::default());
+        Self {
+            dir,
+            appdata,
+            loaded,
+        }
     }
 
     fn hotkeys(&self) -> std::path::PathBuf {
@@ -889,6 +898,7 @@ impl Drop for OwnSettings {
                 None => std::env::remove_var("APPDATA"),
             }
         }
+        settings::update_in_memory(|s| *s = self.loaded.clone());
     }
 }
 
