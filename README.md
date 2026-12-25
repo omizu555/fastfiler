@@ -6,9 +6,9 @@ GUI は **iced** (0.14) ベース。Windows エクスプローラの遅さに耐
 > - 旧 Tauri 2 + Solid.js 実装は 2026-05 のリファクタで削除。
 >   最終地点はタグ `archive/tauri`。
 > - 旧 floem 実装はタブ/ペイン開閉でメモリが増殖する構造問題があり、
->   2026-06 に GPUI へ全面移植 ([ADR 0012](./doc/adr/0012-migrate-floem-to-gpui.md))。
+>   2026-06 に GPUI へ全面移植 ([ADR 0012](./doc/ADR.md))。
 > - GPUI 実装は vendor 依存・ライセンス・テスト不能の負債があり、
->   2026-07 に iced へ全面移植 ([ADR 0013](./doc/adr/0013-migrate-gpui-to-iced.md))。
+>   2026-07 に iced へ全面移植 ([ADR 0013](./doc/ADR.md))。
 >   GPUI 版は削除済み (最終地点はタグ `archive/gpui-final`、移行作業ブランチは
 >   `archive/iced-rewrite`。例: `git switch -c gpui archive/gpui-final` で復元)。
 
@@ -23,23 +23,22 @@ FastFiler が何を目指し、何を**捨てている**かは [`CONTEXT.md`](./
 4. **拡張性** (ユーザーコマンド + ホットキー + テーマの 3 軸に限定)
 
 写真整理用ファイラやプラグイン基盤ではありません。
-何を持たないかの根拠は [`doc/adr/`](./doc/adr/) を参照してください。
+何を持たないかの根拠は [`doc/ADR.md`](./doc/ADR.md) を参照してください。
 
 ## ドキュメント
 
 | ドキュメント | 内容 |
 |---|---|
 | [CONTEXT.md](./CONTEXT.md) | 中核アイデンティティと用語の定義 |
-| [doc/README.md](./doc/README.md) | **doc フォルダの案内** + 実装状況サマリ (まずここ) |
+| [doc/README.md](./doc/README.md) | **doc フォルダの案内** + まだ無いもの (まずここ) |
 | [doc/USAGE.md](./doc/USAGE.md) | 使い方ガイド (操作リファレンス) |
-| [doc/THEMES.md](./doc/THEMES.md) | テーマのカスタマイズ (JSON / 全色キーの説明) |
-| [doc/COMMANDS.md](./doc/COMMANDS.md) | ユーザーコマンド (commands.json の書き方) |
+| [doc/THEMES.md](./doc/THEMES.md) | テーマのカスタマイズ (JSON / 効く色キー) |
+| [doc/COMMANDS.md](./doc/COMMANDS.md) | ユーザーコマンド (commands.json の書き方とレシピ集) |
 | [doc/HOTKEYS.md](./doc/HOTKEYS.md) | ホットキーのカスタマイズ (全アクションの説明) |
 | [doc/ARCHITECTURE.md](./doc/ARCHITECTURE.md) | クレート構成 / 状態モデル / 拡張ポイント |
 | [doc/BUILD.md](./doc/BUILD.md) | ビルド & 開発 & リリース手順 |
 | [doc/IDEAS.md](./doc/IDEAS.md) | 機能アイデアの採否台帳 |
-| [doc/adr/](./doc/adr/) | アーキテクチャ意思決定記録 (ADR) — 何を捨てたか・なぜか |
-| [doc/plan/](./doc/plan/) | 実装計画 (日付付き、作業ログ含む) |
+| [doc/ADR.md](./doc/ADR.md) | 設計の決定記録 (ADR) — 何を捨てたか・なぜか |
 
 ## ディレクトリ構成
 
@@ -50,11 +49,10 @@ fastfiler/
 ├ crates/
 │  ├ fastfiler-domain/   # OS/ファイル操作ライブラリ (GUI 非依存)
 │  ├ fastfiler-core/     # フレームワーク非依存の状態遷移 (Elm 型 update、単体テスト対象)
-│  ├ fastfiler-win/      # Win32 相互運用の薄い皮 (OLE D&D / フォント / 多重起動)
+│  ├ fastfiler-win/      # Win32 相互運用の薄い皮 (OLE D&D / フォント / 多重起動 / 全体のキー)
 │  └ fastfiler-iced/     # iced GUI バイナリ (bin 名 fastfiler)
 └ doc/                   # ドキュメント (案内は doc/README.md)
-   ├ adr/                # ADR (意思決定記録)
-   └ plan/               # 実装計画 (日付付き md)
+   └ ADR.md              # 設計の決定記録
 ```
 
 ## ビルドと起動
@@ -97,9 +95,8 @@ cargo test -p fastfiler-iced --test real_window -- --ignored --test-threads=1
 
 ## バージョン
 
-- **iced 版 (現行)**: GPUI 版の全機能パリティ + 単体テスト 82 本 +
-  メモリ健全性の実測保証 (タブ/ペイン 50 開閉でスレッド・ハンドルが完全復帰) +
-  省メモリレンダラ既定 (WorkingSet ~28MB)。
+- **iced 版 (現行)**: タブとペインを 50 回開閉しても、スレッドとハンドルの数が元に戻ることを実測済み。
+  既定は省メモリのレンダラ (測定値は [ARCHITECTURE §7](./doc/ARCHITECTURE.md))。
 - 旧 GPUI 版 / floem 版: 削除済み (git 履歴参照)。
 
 ## ライセンス
