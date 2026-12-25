@@ -81,6 +81,29 @@ pub struct Found {
     pub caveats: Vec<String>,
 }
 
+/// 探す範囲。
+#[derive(Debug, Clone, Copy)]
+pub enum Scope<'a> {
+    Everywhere,
+    /// このフォルダの下。台帳がいつの内容でも使う。
+    Under(&'a Path),
+    /// このフォルダの下。台帳が今の中身を表していなければ、使わずに理由を返す。
+    UnderIfCurrent(&'a Path),
+}
+
+impl<'a> Scope<'a> {
+    fn folder(self) -> Option<&'a Path> {
+        match self {
+            Self::Everywhere => None,
+            Self::Under(folder) | Self::UnderIfCurrent(folder) => Some(folder),
+        }
+    }
+
+    fn needs_current(self) -> bool {
+        matches!(self, Self::UnderIfCurrent(_))
+    }
+}
+
 /// 台帳で検索できなかった理由。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unusable {
@@ -170,12 +193,11 @@ fn path_in(local_app_data: &Path) -> PathBuf {
     local_app_data.join("FileDaicho").join("ledger.db")
 }
 
-/// 台帳を検索する。`scope` があればそのフォルダの下だけを探し、その場所が今の中身を
-/// 表していないときは探さずに理由を返す。`cancel` を立てると途中で止まる。
+/// 台帳を検索する。`cancel` を立てると途中で止まる。
 pub fn search(
     ledger: &Path,
     query: &Query,
-    scope: Option<&Path>,
+    scope: Scope,
     limit: usize,
     now: i64,
     cancel: &Arc<AtomicBool>,
@@ -187,7 +209,8 @@ pub fn search(
     let tx = conn.unchecked_transaction()?;
     let places = read_places(&tx, now)?;
     let top = scope
-        .map(|folder| locate(&tx, &places, folder))
+        .folder()
+        .map(|folder| locate(&tx, &places, folder, scope.needs_current()))
         .transpose()?;
     let (kept, total) = scan(&tx, query, top, limit, MANY_FOLDERS)?;
 
@@ -219,11 +242,12 @@ fn caveats(
     conn: &Connection,
     folders: &mut Folders,
     places: &[Place],
-    scope: Option<&Path>,
+    scope: Scope,
 ) -> rusqlite::Result<Vec<String>> {
     /// 権限が無い。FastFiler にも読めないので、伝えても仕方がない。
     const ACCESS_DENIED: i64 = 5;
-    let scope = scope.map(|s| s.to_string_lossy().into_owned());
+    let needs_current = scope.needs_current();
+    let scope = scope.folder().map(|s| s.to_string_lossy());
     let inside = |path: &str| scope.as_ref().map_or(true, |s| covers(s, path));
     let mut out = Vec::new();
 
@@ -234,7 +258,8 @@ fn caveats(
     let mut excluded: Vec<&str> = Vec::new();
     for p in places.iter().filter(holding) {
         if let Trust::Unsure(_) = p.trust {
-            if scope.is_some() {
+            // ほかの探し方では、置き場所の状態を呼ぶ側が伝える (`describe`)
+            if needs_current {
                 out.push(format!("台帳は{}です", p.trust));
             }
         }
@@ -368,7 +393,12 @@ fn covers(folder: &str, path: &str) -> bool {
 }
 
 /// 探し始めるフォルダの番号。
-fn locate(conn: &Connection, places: &[Place], folder: &Path) -> Result<i64, Unusable> {
+fn locate(
+    conn: &Connection,
+    places: &[Place],
+    folder: &Path,
+    needs_current: bool,
+) -> Result<i64, Unusable> {
     let folder = folder.to_string_lossy();
     let holding = places
         .iter()
@@ -376,10 +406,11 @@ fn locate(conn: &Connection, places: &[Place], folder: &Path) -> Result<i64, Unu
     let (place, rest) = holding
         .min_by_key(|(_, rest)| rest.len())
         .ok_or(Unusable::NotListed)?;
-    if !matches!(
+    let usable = matches!(
         place.trust,
         Trust::Current | Trust::Following | Trust::Rebuilding | Trust::Unsure(_)
-    ) {
+    );
+    if needs_current && !usable {
         return Err(Unusable::Untrusted(place.trust));
     }
     let top = "SELECT id, error FROM dir WHERE parent IS NULL AND name = ?1";
@@ -635,7 +666,8 @@ mod tests {
     fn find(l: &Ledger, text: &str, scope: Option<&str>) -> Result<Found, Unusable> {
         let query = Query::parse(text).unwrap();
         let cancel = Arc::default();
-        search(&l.path(), &query, scope.map(Path::new), 100, NOW, &cancel)
+        let scope = scope.map_or(Scope::Everywhere, |s| Scope::UnderIfCurrent(Path::new(s)));
+        search(&l.path(), &query, scope, 100, NOW, &cancel)
     }
 
     fn paths(found: Result<Found, Unusable>) -> Vec<String> {
@@ -716,7 +748,15 @@ mod tests {
             l.file(c, &format!("f{:02}", (i * 7) % 50));
         }
         let query = Query::parse("f").unwrap();
-        let found = search(&l.path(), &query, None, 3, NOW, &Arc::default()).unwrap();
+        let found = search(
+            &l.path(),
+            &query,
+            Scope::Everywhere,
+            3,
+            NOW,
+            &Arc::default(),
+        )
+        .unwrap();
         assert_eq!(found.total, 50);
         let names: Vec<_> = found.hits.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(names, ["f00", "f01", "f02"]);
@@ -743,6 +783,46 @@ mod tests {
             [""; 0],
             "探し始めのフォルダ自身は結果に入れない"
         );
+    }
+
+    #[test]
+    fn a_chosen_folder_is_searched_however_old_the_ledger_is() {
+        let l = sample();
+        l.run("UPDATE place SET checked_at = checked_at - 172800");
+        let query = Query::parse("report").unwrap();
+        let look = |scope| search(&l.path(), &query, scope, 100, NOW, &Arc::default());
+        let users = Path::new("C:\\Users");
+        assert_eq!(
+            look(Scope::UnderIfCurrent(users)),
+            Err(Unusable::Untrusted(Trust::Old(172800)))
+        );
+        assert_eq!(
+            paths(look(Scope::Under(users))),
+            ["C:\\Users\\report-a.txt", "C:\\Users\\Docs\\REPORT-b.txt"]
+        );
+        let nowhere = look(Scope::Under(Path::new("C:\\Nowhere")));
+        assert_eq!(nowhere, Err(Unusable::NotListed));
+    }
+
+    #[test]
+    fn a_chosen_folder_does_not_repeat_how_old_the_ledger_is() {
+        let mut l = Ledger::new();
+        let share = l.place("\\\\sv\\share");
+        l.folder(share, "計画");
+        l.run("UPDATE place SET checked_at = checked_at - 3600, excludes = 'old'");
+        let query = Query::parse("a").unwrap();
+        let caveats = |scope| {
+            let found = search(&l.path(), &query, scope, 100, NOW, &Arc::default());
+            found.unwrap().caveats
+        };
+        let plan = Path::new("\\\\sv\\share\\計画");
+        let excluded = "除外したフォルダ (old) の中は探していません";
+        assert_eq!(
+            caveats(Scope::UnderIfCurrent(plan)),
+            ["台帳は1時間前の内容です", excluded]
+        );
+        // 置き場所の状態は、呼ぶ側が `describe` で伝える
+        assert_eq!(caveats(Scope::Under(plan)), [excluded]);
     }
 
     #[test]
@@ -943,7 +1023,8 @@ mod tests {
         let l = sample();
         let missing = l.dir.path().join("none.db");
         let query = Query::parse("a").unwrap();
-        let open = |p: &Path| search(p, &query, None, 1, NOW, &Arc::default()).unwrap_err();
+        let open =
+            |p: &Path| search(p, &query, Scope::Everywhere, 1, NOW, &Arc::default()).unwrap_err();
         assert_eq!(open(&missing), Unusable::Missing);
         assert!(!missing.exists(), "開くだけで作ってしまわない");
 
@@ -980,7 +1061,7 @@ mod tests {
         l.run("COMMIT");
         let query = Query::parse("f").unwrap();
         let cancel = Arc::new(AtomicBool::new(true));
-        let got = search(&l.path(), &query, None, 10, NOW, &cancel);
+        let got = search(&l.path(), &query, Scope::Everywhere, 10, NOW, &cancel);
         assert_eq!(got, Err(Unusable::Canceled));
     }
 }

@@ -1,4 +1,5 @@
 //! フォルダの下の検索。FileDaicho の台帳を引き、使えなければその場でたどって探す。
+//! 言葉の中にフォルダのパスがあれば、渡されたフォルダの代わりにその下を探す。
 //! 結果はイベント (`search-hits` / `search-done` / `search-details`) で少しずつ届ける。
 
 use std::path::{Path, PathBuf};
@@ -12,8 +13,8 @@ use serde::Serialize;
 
 use crate::events::{self, EventSink};
 use crate::fs::{self, Details};
-use crate::ledger::{self, Unusable};
-use crate::query::Query;
+use crate::ledger::{self, Scope, Unusable};
+use crate::query::{Invalid, Query, QUOTE_HINT};
 
 #[derive(Serialize, Clone)]
 pub struct SearchHit {
@@ -108,22 +109,29 @@ struct Job {
 }
 
 impl Job {
-    fn run(&self, query: Option<Query>) {
+    fn run(&self, query: Result<Query, Invalid>) {
         let (mut total, mut more, mut note) = (0, false, None);
         let mut listed = Vec::new();
-        if let Some(query) = query {
-            match self.ask_ledger(&query) {
+        match query {
+            Ok(query) => match self.ask_ledger(&query) {
                 Ok(found) => {
                     total = found.total;
                     note = (!found.caveats.is_empty()).then(|| found.caveats.join("。"));
                     listed = found.hits;
                 }
                 Err(Unusable::Canceled) => {}
-                Err(why) => {
-                    (total, more) = self.walk(&query);
-                    note = Some(format!("{why}。その場で探しました"));
-                }
-            }
+                Err(why) => match query.folder().filter(|f| !f.is_dir()) {
+                    Some(f) => {
+                        note = Some(format!("{} が見つかりません。{QUOTE_HINT}", f.display()))
+                    }
+                    None => {
+                        (total, more) = self.walk(&query);
+                        note = Some(format!("{why}。その場で探しました"));
+                    }
+                },
+            },
+            Err(Invalid::Empty) => {}
+            Err(why) => note = Some(why.to_string()),
         }
         let done = SearchDone {
             job_id: self.job_id,
@@ -170,10 +178,16 @@ impl Job {
         events::emit(self.sink.as_ref(), "search-hits", &hits);
     }
 
+    /// 探すフォルダ。
+    fn top<'a>(&'a self, query: &'a Query) -> &'a Path {
+        query.folder().unwrap_or(&self.root)
+    }
+
     fn ask_ledger(&self, query: &Query) -> Result<ledger::Found, Unusable> {
         let path = self.opts.ledger.as_deref().ok_or(Unusable::Missing)?;
         let (max, now) = (self.opts.max_results, ledger::now());
-        let found = ledger::search(path, query, Some(&self.root), max, now, &self.cancel)?;
+        let scope = Scope::UnderIfCurrent(self.top(query));
+        let found = ledger::search(path, query, scope, max, now, &self.cancel)?;
         let hits = found.hits.iter().map(|h| SearchHit {
             path: h.path(),
             name: h.name.clone(),
@@ -190,7 +204,9 @@ impl Job {
         const INTERVAL: Duration = Duration::from_millis(100);
         let (mut total, mut more) = (0, false);
         let (mut found, mut sent_at) = (Vec::new(), Instant::now());
-        let walker = WalkBuilder::new(&self.root).standard_filters(false).build();
+        let walker = WalkBuilder::new(self.top(query))
+            .standard_filters(false)
+            .build();
         for entry in walker {
             if self.canceled() {
                 break;
@@ -330,6 +346,50 @@ mod tests {
             let (paths, _) = run(&root, "report 2026", ledger, 100);
             assert_eq!(paths, [path("2026 Report.txt")], "言葉の書き方は台帳と同じ");
         }
+    }
+
+    #[test]
+    fn a_path_in_the_words_replaces_the_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut l, top) = ledger_for(tmp.path());
+        let (here, there) = (tmp.path().join("here"), tmp.path().join("my docs"));
+        for (dir, name) in [(&here, "a-here"), (&there, "a-there")] {
+            std::fs::create_dir(dir).unwrap();
+            std::fs::write(dir.join(name), "").unwrap();
+        }
+        let id = l.folder(top, "my docs");
+        l.file(id, "a-ledger");
+        let text = format!("a \"{}\"", there.display());
+        let path = |name| there.join(name).to_string_lossy().into_owned();
+
+        let (paths, done) = run(&here, &text, Some(l.path()), 10);
+        assert_eq!(paths, [path("a-ledger")], "台帳を引く");
+        assert_eq!(done["note"], Value::Null);
+        let (paths, _) = run(&here, &text, None, 10);
+        assert_eq!(paths, [path("a-there")], "その場でたどる");
+    }
+
+    #[test]
+    fn says_so_when_the_folder_in_the_words_does_not_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("docs"), "").unwrap();
+        // 囲み忘れると、空白の前までがフォルダになる
+        let text = format!("{}\\my docs", tmp.path().display());
+        let (paths, done) = run(tmp.path(), &text, None, 10);
+        assert!(paths.is_empty());
+        let note = done["note"].as_str().unwrap();
+        assert!(note.contains("\\my が見つかりません"), "{note}");
+        assert!(note.contains("囲"), "直し方も伝える: {note}");
+    }
+
+    #[test]
+    fn says_what_is_missing_when_there_is_only_a_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("a"), "").unwrap();
+        let text = tmp.path().display().to_string();
+        let (paths, done) = run(tmp.path(), &text, None, 10);
+        assert!(paths.is_empty());
+        assert_eq!(done["note"], crate::query::Invalid::NoName.to_string());
     }
 
     #[test]

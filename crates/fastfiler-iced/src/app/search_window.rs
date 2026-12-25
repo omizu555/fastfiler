@@ -10,9 +10,9 @@ use std::time::Duration;
 use fastfiler_core::search_window::{Found, Hit, SearchEffect, SearchMsg, SearchWindow, MAX_HITS};
 use fastfiler_core::update_app::AppMsg;
 use fastfiler_core::{Details, Effect, NavKey, PaneMsg};
-use fastfiler_domain::ledger::{self, Unusable};
+use fastfiler_domain::ledger::{self, Scope, Unusable};
 use fastfiler_domain::name_order;
-use fastfiler_domain::query::Query;
+use fastfiler_domain::query::{Query, QUOTE_HINT};
 use fastfiler_win::global_hotkey::GlobalHotkey;
 use fastfiler_win::window_interop::WindowState;
 use iced::advanced::widget::operation::{Focusable, Operation};
@@ -272,7 +272,11 @@ impl App {
                 let cancel = open.cancel.clone();
                 let known: HashSet<String> = self.icons.keys().cloned().collect();
                 let find = async move {
-                    let job = tokio::task::spawn_blocking(move || find(&text, &cancel));
+                    let job = tokio::task::spawn_blocking(move || {
+                        let ledger = ledger::default_path();
+                        let ledger = ledger.ok_or_else(|| Unusable::Missing.to_string())?;
+                        find(&ledger, &text, &cancel)
+                    });
                     job.await.unwrap_or_else(|e| Err(e.to_string()))
                 };
                 Task::future(find).then(move |result| {
@@ -384,11 +388,18 @@ fn list_msg(event: ListEvent) -> Option<SearchMsg> {
 }
 
 /// 台帳を検索する (時間がかかるので UI スレッドでは呼ばない)。
-fn find(text: &str, cancel: &Arc<AtomicBool>) -> Result<Found, String> {
-    let query = Query::parse(text).ok_or("探す言葉がありません")?;
-    let path = ledger::default_path().ok_or_else(|| Unusable::Missing.to_string())?;
-    let found = ledger::search(&path, &query, None, MAX_HITS, ledger::now(), cancel);
-    Ok(to_core(found.map_err(|e| e.to_string())?))
+fn find(ledger: &Path, text: &str, cancel: &Arc<AtomicBool>) -> Result<Found, String> {
+    let query = Query::parse(text).map_err(|e| e.to_string())?;
+    let scope = query.folder().map_or(Scope::Everywhere, Scope::Under);
+    let found = ledger::search(ledger, &query, scope, MAX_HITS, ledger::now(), cancel);
+    match (found, query.folder()) {
+        (Ok(found), _) => Ok(to_core(found)),
+        (Err(Unusable::NotListed), Some(folder)) => Err(format!(
+            "{} は台帳に載っていません。{QUOTE_HINT}",
+            folder.display()
+        )),
+        (Err(why), _) => Err(why.to_string()),
+    }
 }
 
 fn to_core(found: ledger::Found) -> Found {
@@ -459,6 +470,7 @@ mod tests {
     use super::*;
     use crate::widgets::file_list::HEADER_H;
     use fastfiler_core::model::Column;
+    use fastfiler_domain::ledger::fixture::Ledger;
     use iced::Point;
     use iced_test::simulator;
 
@@ -555,6 +567,27 @@ mod tests {
     }
 
     /// 本体で名前を変えている途中に窓を出しても、本体の入力欄はそのままにする。
+    #[test]
+    fn a_path_in_the_words_limits_the_search() {
+        let mut l = Ledger::new();
+        let c = l.place("C:");
+        let docs = l.folder(c, "docs");
+        l.file(c, "a1");
+        l.file(docs, "a2");
+        let find = |text| find(&l.path(), text, &Arc::default());
+        let paths = |text| {
+            let hits = find(text).unwrap().hits;
+            hits.iter().map(Hit::path).collect::<Vec<_>>()
+        };
+        assert_eq!(paths("a"), [Path::new(r"C:\a1"), Path::new(r"C:\docs\a2")]);
+        assert_eq!(paths(r"C:\docs a"), [Path::new(r"C:\docs\a2")]);
+
+        // 囲み忘れると、空白の前までがフォルダになる
+        let why = find(r"C:\my docs").unwrap_err();
+        assert!(why.contains(r"C:\my は台帳に載っていません"), "{why}");
+        assert!(why.contains("囲"), "直し方も伝える: {why}");
+    }
+
     #[test]
     fn focusing_the_input_leaves_other_inputs_alone() {
         struct Fake(bool, u32);

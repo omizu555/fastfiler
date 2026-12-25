@@ -47,7 +47,7 @@ pub const MULTILINE_HINT: &str =
     "1 行につき 1 フォルダを作成します (aaa\\iii\\uuu で階層作成 / 空行は無視 / Ctrl+Enter で作成)";
 
 /// 検索バーと検索の窓の入力欄に薄く出す書き方の例。
-pub const SEARCH_HINT: &str = "名前の一部、*.txt など…";
+pub const SEARCH_HINT: &str = r"名前の一部、*.txt、D:\資料 報告 など…";
 
 pub struct App {
     model: AppModel,
