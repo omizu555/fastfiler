@@ -6,7 +6,7 @@
 //!  - `trash`: ごみ箱への削除と復元
 //!  - `name_order`: 名前の並び順 (エクスプローラーと同じ自然順)
 //!  - `query`: 検索の言葉 / `ledger`: FileDaicho の台帳を読む / `search`: フォルダの下の検索
-//!  - `shell` / `shell_assoc` / `win_clipboard` / `virtual_files` / `icons`: Windows シェル統合
+//!  - `shell` / `win_clipboard` / `virtual_files` / `icons`: Windows シェル統合
 //!  - `templates` / `user_commands`: 新規ファイルテンプレートとユーザーコマンド
 //!  - `undo`: in-memory Undo スタック (ADR 0006/0008)
 //!  - `ascii_tree`: 選択フォルダの構造を ASCII (ボックス罫線) 文字列化
@@ -33,7 +33,6 @@ pub mod path_util;
 pub mod query;
 pub mod search;
 pub mod shell;
-pub mod shell_assoc;
 pub mod templates;
 pub mod trash;
 pub mod undo;

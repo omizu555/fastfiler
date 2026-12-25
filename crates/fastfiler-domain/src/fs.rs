@@ -181,13 +181,6 @@ pub fn list_dirs(path: String, include_hidden: Option<bool>) -> AppResult<Vec<Fi
     Ok(out)
 }
 
-pub fn home_dir() -> AppResult<String> {
-    let h = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .map_err(|_| AppError::EnvMissing("USERPROFILE"))?;
-    Ok(h)
-}
-
 pub fn list_drives() -> AppResult<Vec<DriveInfo>> {
     #[cfg(windows)]
     {

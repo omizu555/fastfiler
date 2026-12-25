@@ -142,11 +142,6 @@ impl AppModel {
         self.active_tab().focused
     }
 
-    pub fn focused_state_mut(&mut self) -> &mut PaneState {
-        let id = self.focused_pane();
-        &mut self.panes[id]
-    }
-
     /// フォーカスペインを dir 方向に分割する。ロックタブ内の新ペインはロック継承
     /// (タブ単位ロックなので自動)。戻り値: 新ペイン。
     pub fn split_focused(&mut self, dir: SplitDir) -> PaneId {

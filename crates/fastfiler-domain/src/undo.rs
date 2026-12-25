@@ -70,15 +70,6 @@ impl UndoOp {
             UndoOp::Trash { items } => items.len(),
         }
     }
-
-    /// 代表パス (ステータスバー表示用)。Move/Trash の場合は先頭要素の戻し先。
-    pub fn representative_path(&self) -> Option<&std::path::Path> {
-        match self {
-            UndoOp::Rename { from, .. } => Some(from.as_path()),
-            UndoOp::Move { items } => items.first().map(|i| i.from.as_path()),
-            UndoOp::Trash { items } => items.first().map(|i| i.original_path.as_path()),
-        }
-    }
 }
 
 /// in-memory Undo スタック (容量 [`MAX_HISTORY`])。

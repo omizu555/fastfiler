@@ -31,7 +31,6 @@ fixture = ["dep:tempfile"]
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-winreg = "0.52"
 windows = { workspace = true, features = [
     "implement",
     "Win32_Foundation",
@@ -52,6 +51,5 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
-    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 windows-core.workspace = true
