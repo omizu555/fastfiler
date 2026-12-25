@@ -19,7 +19,7 @@ new_key_type! {
 /// 一覧の 1 行。表示テキストとソートキーは生成時に前計算する (計画書 §9-4)。
 ///
 /// domain の `fs::FileEntry` から GUI 層で変換する (core は domain に依存しない —
-/// GPL コードを一切リンクしない層を保つため。計画書 §5.1)。
+/// OS 操作なしで単体テストできる層を保つため。計画書 §5.1)。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Entry {
     // 生成後は不変なので Box<str> (16B) — String (24B) だと 10 万行フォルダで
