@@ -188,6 +188,7 @@ fn dispatch(m: &mut AppModel, msg: AppMsg) -> Vec<Effect> {
                     | PaneMsg::OpenPathEdit
                     | PaneMsg::RightPressed { .. }
                     | PaneMsg::OpenMenu { .. }
+                    | PaneMsg::OpenSavedSearches(_)
                     | PaneMsg::ShellMenuRequest { .. }
             ) {
                 if let Some(tix) = tix {
@@ -945,6 +946,19 @@ mod tests {
             m.panes[first].overlay,
             Some(crate::model::Overlay::ContextMenu { .. })
         ));
+    }
+
+    #[test]
+    fn the_star_in_an_unfocused_pane_moves_focus() {
+        // 重ねて出すものは、フォーカスのあるペインの分しか描かれない
+        let mut m = model();
+        let first = m.focused_pane();
+        update_app(&mut m, AppMsg::Pane(first, PaneMsg::OpenSearch));
+        update_app(&mut m, AppMsg::Tab(TabMsg::SplitFocused(SplitDir::Row)));
+        assert_ne!(m.focused_pane(), first);
+        let star = PaneMsg::OpenSavedSearches(vec![]);
+        update_app(&mut m, AppMsg::Pane(first, star));
+        assert_eq!(m.focused_pane(), first);
     }
 
     #[test]

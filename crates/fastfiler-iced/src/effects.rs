@@ -192,6 +192,8 @@ pub fn run(effect: Effect, jobs: &Jobs) -> Task<Msg> {
         | Effect::OpenTabFor { .. }
         | Effect::StartSearch { .. }
         | Effect::CancelSearch { .. }
+        | Effect::SearchFilled { .. }
+        | Effect::KeepSearch { .. }
         | Effect::DropTransfer { .. } // update_app 内で展開済み (ここには来ない)
         | Effect::DeleteToTrash { .. } // app.rs run_effects 側で処理 (hwnd が要る)
         | Effect::DeleteForever { .. } // 同上 (job 登録が要る)

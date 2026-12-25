@@ -15,7 +15,8 @@ crates/
 │                       shell / win_clipboard / virtual_files / ole_dnd / icons /
 │                       search / query (検索の言葉) / ledger (FileDaicho の台帳) ほか
 ├── fastfiler-core/     状態と更新 (I/O なし、OS と GUI の型を使わない、単体テストの対象)
-│                       app_model / model (ペイン) / bsp (分割) / tree / search_window
+│                       app_model / model (ペイン) / bsp (分割) / tree / search_window /
+│                       saved_searches (検索の ★)
 │                       update_app → update (更新) / effect (副作用の指示) / selection /
 │                       transfer (衝突の解決) / menu / session / persist / scrollbar
 ├── fastfiler-win/      窓 (HWND) が要る Win32 の配線

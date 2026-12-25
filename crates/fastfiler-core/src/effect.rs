@@ -112,6 +112,15 @@ pub enum Effect {
     CancelSearch {
         job_id: u64,
     },
+    /// 保存した言葉を検索ボックスに入れた。続きを打てるようにし、もう探せるなら探す。
+    SearchFilled {
+        pane: PaneId,
+    },
+    /// 検索の言葉を保存する (`on` が false なら、保存をやめる)。
+    KeepSearch {
+        text: String,
+        on: bool,
+    },
     // ---- メニュー / シェル統合 (Phase 5a) ----
     /// テンプレートから新規ファイル (同名は domain が連番)。
     CreateFromTemplate {

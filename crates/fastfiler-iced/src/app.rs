@@ -157,6 +157,8 @@ pub enum Msg {
         window: window::Id,
         back: bool,
     },
+    /// ペインの検索ボックスの ★ を押した。
+    OpenSavedSearches(PaneId),
     OpenSearchWindow,
     SearchWindow(window::Id, search_window::Event),
     /// domain イベント (watcher / ジョブ)。
@@ -625,6 +627,10 @@ pub fn update(app: &mut App, msg: Msg) -> Task<Msg> {
                 PaneMsg::GoForward
             }))
         }
+        Msg::OpenSavedSearches(pane) => {
+            let saved = app.settings.saved_searches.clone();
+            app.apply(AppMsg::Pane(pane, PaneMsg::OpenSavedSearches(saved)))
+        }
         Msg::OpenSearchWindow => app.open_search_window(),
         Msg::SearchWindow(id, event) => app.on_search_event(id, event),
         Msg::Window(id, ev) if app.search_window.as_ref().is_some_and(|w| w.id == id) => {
@@ -828,6 +834,17 @@ impl App {
         ))
     }
 
+    /// フォーカスペインで、検索ボックスの ★ のメニューが開いているか。
+    fn star_menu_open(&self) -> bool {
+        let pane = self.model.panes.get(self.model.focused_pane());
+        pane.is_some_and(|p| {
+            matches!(
+                p.overlay,
+                Some(fastfiler_core::Overlay::SavedSearches { .. })
+            )
+        })
+    }
+
     fn apply(&mut self, msg: AppMsg) -> Task<Msg> {
         let focused_before = self.model.focused_pane();
         let input_before = self
@@ -840,6 +857,7 @@ impl App {
             .panes
             .get(focused_before)
             .is_some_and(|p| p.search.is_some());
+        let star_before = self.star_menu_open();
         let effects = update_app(&mut self.model, msg);
         self.sync_modal_editor();
         let mut task = self.run_effects(effects);
@@ -864,7 +882,9 @@ impl App {
             .panes
             .get(self.model.focused_pane())
             .is_some_and(|p| p.search.is_some());
-        if !search_before && search_now {
+        // ★ のメニューを閉じたら、続きを打てるように戻す (カーソルは末尾に行く)
+        let star_closed = star_before && !self.star_menu_open();
+        if search_now && (!search_before || star_closed) {
             task = Task::batch([task, iced::widget::operation::focus(search_input_id())]);
         }
         task

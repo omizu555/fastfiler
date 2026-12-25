@@ -963,6 +963,51 @@ fn search_shortcut_opens_search_bar() {
     );
 }
 
+/// 検索ボックスの ★: 保存 → 呼び出し → 保存をやめる。設定ファイルに残る。
+#[test]
+fn searches_are_saved_and_recalled_with_the_star() {
+    let _g = exclusive();
+    let own = OwnSettings::new();
+    let empty = tempfile::tempdir().unwrap();
+    let mut app = boot_at(empty.path());
+    let send = |app: &mut App, msg| {
+        let _ = app::update(app, Msg::Core(AppMsg::Focused(msg)));
+    };
+    let saved = || {
+        let path = own.dir.path().join("FastFiler").join("settings.json");
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        json["saved_searches"].clone()
+    };
+    use fastfiler_core::PaneMsg;
+    send(&mut app, PaneMsg::OpenSearch);
+    for text in ["*.none", r"C:\Windows"] {
+        send(&mut app, PaneMsg::SearchInput(text.into()));
+        click_and_apply(&mut app, "☆");
+        send(&mut app, PaneMsg::MenuClicked(vec![0]));
+    }
+    assert_eq!(saved(), serde_json::json!(["*.none", r"C:\Windows"]));
+
+    // フォルダだけなら、入れるところまで (続きの名前を待つ)
+    send(&mut app, PaneMsg::SearchInput("other".into()));
+    click_and_apply(&mut app, "☆");
+    send(&mut app, PaneMsg::MenuClicked(vec![2]));
+    let query = app::search_query_for_test(&app);
+    assert_eq!(query.as_deref(), Some(r"C:\Windows "));
+    assert!(!app::search_started_for_test(&app));
+
+    // 探せる言葉なら、すぐ探す
+    click_and_apply(&mut app, "★");
+    send(&mut app, PaneMsg::MenuClicked(vec![1]));
+    let query = app::search_query_for_test(&app);
+    assert_eq!(query.as_deref(), Some("*.none "));
+    assert!(app::search_started_for_test(&app));
+
+    click_and_apply(&mut app, "★");
+    send(&mut app, PaneMsg::MenuClicked(vec![0]));
+    assert_eq!(saved(), serde_json::json!([r"C:\Windows"]));
+}
+
 /// フッタに選択の合計サイズと空き容量が出て、狭いペインでも高さが変わらない。
 #[test]
 fn footer_shows_size_and_free_space_on_one_line() {

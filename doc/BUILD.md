@@ -65,7 +65,7 @@ crates/fastfiler-iced     GUI バイナリ (これをビルドする。bin 名 f
 - デバッグ起動でコンソールにパニックが出る (`RUST_BACKTRACE=1` 推奨)。
 - ユーザーデータは `%APPDATA%\FastFiler\` 配下:
   - `session.json` — セッション (タブ / 分割 / 列幅 / ロック / ウィンドウ位置)
-  - `settings.json` — 設定 (テーマ / スタイル / フォント / レンダラ / タブ列数 など)
+  - `settings.json` — 設定 (テーマ / スタイル / フォント / レンダラ / タブ列数 / 保存した検索 など)
   - `hotkeys.json` — ホットキーの割り当て
   - `themes/` / `commands/` / `templates/` — 利用者が置くテーマ、コマンド、雛形
   - `ole_diag.log` — ドラッグ&ドロップの診断ログ (1MB を超えると作り直す)

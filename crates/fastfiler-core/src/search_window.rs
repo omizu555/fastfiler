@@ -108,6 +108,8 @@ pub enum SearchMsg {
         ix: usize,
         at: (f32, f32),
     },
+    /// 検索ボックスの ★ を押した (保存してある言葉を添えて)。
+    OpenSaved(Vec<String>),
     MenuClicked(usize),
     MenuClose,
     /// 下の欄に出す知らせ (開けなかったときなど)。None で消す。
@@ -133,12 +135,18 @@ pub enum SearchEffect {
     /// 入っているフォルダを開いて選択する。
     Reveal(PathBuf),
     CopyPath(PathBuf),
+    /// 検索の言葉を保存する (`on` が false なら、保存をやめる)。
+    Keep {
+        text: String,
+        on: bool,
+    },
 }
 
 #[derive(Debug)]
 pub struct Menu {
     pub items: Vec<MenuItem>,
-    pub at: (f32, f32),
+    /// 右クリックした位置。★ のメニューなら None (★ の下に出す)。
+    pub at: Option<(f32, f32)>,
 }
 
 #[derive(Debug)]
@@ -308,13 +316,26 @@ impl SearchWindow {
                         MenuItem::leaf("場所を開く", MenuAction::Reveal),
                         MenuItem::leaf("パスをコピー", MenuAction::CopyPath),
                     ],
-                    at,
+                    at: Some(at),
+                });
+                vec![]
+            }
+            SearchMsg::OpenSaved(saved) => {
+                self.menu = Some(Menu {
+                    items: crate::saved_searches::menu(&saved, &self.text),
+                    at: None,
                 });
                 vec![]
             }
             SearchMsg::MenuClicked(ix) => {
-                let item = self.menu.take().and_then(|m| m.items.into_iter().nth(ix));
-                item.map_or(vec![], |i| self.run(i.action))
+                let item = self.menu.as_ref().and_then(|m| m.items.get(ix));
+                match item.filter(|i| i.enabled).map(|i| i.action.clone()) {
+                    Some(action) => {
+                        self.menu = None;
+                        self.run_menu(action)
+                    }
+                    None => vec![],
+                }
             }
             SearchMsg::MenuClose => {
                 self.menu = None;
@@ -344,6 +365,23 @@ impl SearchWindow {
         }
         self.state = State::Waiting;
         vec![SearchEffect::Cancel, SearchEffect::Wait(self.seq)]
+    }
+
+    fn run_menu(&mut self, action: MenuAction) -> Vec<SearchEffect> {
+        match action {
+            MenuAction::SaveSearch(text) => vec![SearchEffect::Keep { text, on: true }],
+            MenuAction::ForgetSearch(text) => vec![SearchEffect::Keep { text, on: false }],
+            MenuAction::UseSearch(text) => {
+                // 続けて打った言葉がつながらないよう、空白を足しておく
+                let mut fx = self.input(text + " ");
+                if self.state == State::Waiting {
+                    fx.retain(|e| !matches!(e, SearchEffect::Wait(_)));
+                    fx.extend(self.start());
+                }
+                fx
+            }
+            action => self.run(action),
+        }
     }
 
     fn start(&mut self) -> Vec<SearchEffect> {
@@ -377,7 +415,8 @@ impl SearchWindow {
         self.generation += 1;
         self.cursor = None;
         self.selected.clear();
-        self.menu = None;
+        // 行のメニューは相手の行が無くなる。★ のメニューは一覧と関わりが無い
+        self.menu = self.menu.take().filter(|m| m.at.is_none());
         self.scroll_offset = 0.0;
     }
 
@@ -560,6 +599,68 @@ mod tests {
         let result = Ok(found(&["report"]));
         w.update(SearchMsg::Found { seq, result });
         assert_eq!(names(&w), ["report"]);
+    }
+
+    fn open_star(w: &mut SearchWindow, saved: &[&str]) {
+        let saved = saved.iter().map(|s| s.to_string()).collect();
+        assert_eq!(w.update(SearchMsg::OpenSaved(saved)), []);
+        assert_eq!(w.menu.as_ref().expect("メニューが出る").at, None);
+    }
+
+    #[test]
+    fn a_saved_search_is_searched_at_once() {
+        let mut w = window();
+        w.update(SearchMsg::Input("old".into()));
+        open_star(&mut w, &["*.psd", r"E:\temp"]);
+        let fx = w.update(SearchMsg::MenuClicked(2));
+        let [SearchEffect::Cancel, SearchEffect::Search { text, .. }] = &fx[..] else {
+            panic!("{fx:?}");
+        };
+        assert_eq!(text, r"E:\temp");
+        // 続けて打った言葉がつながらないよう、空白を足しておく
+        assert_eq!(w.text, r"E:\temp ");
+        assert!(w.menu.is_none());
+
+        // もう探してある言葉なら、結果をそのまま使う
+        let mut w = window();
+        search(&mut w, "*.psd", found(&["a.psd"]));
+        open_star(&mut w, &["*.psd"]);
+        assert_eq!(w.update(SearchMsg::MenuClicked(1)), []);
+        assert_eq!(names(&w), ["a.psd"]);
+    }
+
+    #[test]
+    fn the_star_menu_saves_and_forgets() {
+        let click = |text: &str| {
+            let mut w = window();
+            w.update(SearchMsg::Input(text.into()));
+            open_star(&mut w, &["*.psd"]);
+            let fx = w.update(SearchMsg::MenuClicked(0));
+            assert_eq!(w.text, text);
+            (fx, w.menu.is_some())
+        };
+        let keep = |text: &str, on| {
+            let text = text.into();
+            (vec![SearchEffect::Keep { text, on }], false)
+        };
+        assert_eq!(click("報告"), keep("報告", true));
+        assert_eq!(click("*.psd"), keep("*.psd", false));
+        assert_eq!(click(""), (vec![], true), "選べない項目では閉じない");
+    }
+
+    #[test]
+    fn results_do_not_close_the_star_menu() {
+        let mut w = window();
+        w.update(SearchMsg::Input("a".into()));
+        let fx = w.update(SearchMsg::Enter { ctrl: false });
+        let [SearchEffect::Search { seq, .. }] = fx[..] else {
+            panic!("{fx:?}");
+        };
+        open_star(&mut w, &["b"]);
+        let result = Ok(found(&["a1"]));
+        w.update(SearchMsg::Found { seq, result });
+        assert_eq!(names(&w), ["a1"]);
+        assert!(w.menu.is_some());
     }
 
     #[test]

@@ -18,10 +18,11 @@ use fastfiler_win::window_interop::WindowState;
 use iced::advanced::widget::operation::{Focusable, Operation};
 use iced::advanced::widget::Id;
 use iced::keyboard::{self, key::Named, Key};
-use iced::widget::{column, container, operation, stack, text, text_input};
+use iced::widget::{column, container, operation, row, stack, text, text_input};
 use iced::{window, Element, Length, Rectangle, Size, Task};
 
 use super::placement::{no_file_drop, place_window, window_state};
+use super::view::star_button;
 use super::{App, Msg, SEARCH_HINT};
 use crate::effects::{self, ChannelSink, IconBytes};
 use crate::widgets::context_menu::{ContextMenu, MenuEvent};
@@ -49,6 +50,8 @@ impl Drop for Open {
 #[derive(Debug, Clone)]
 pub enum Event {
     Search(SearchMsg),
+    /// 検索ボックスの ★ を押した。
+    OpenSaved,
     /// 窓ができた (まだ見えない)。
     Opened,
     /// 位置か大きさが変わった。
@@ -150,6 +153,10 @@ impl App {
         }
         match event {
             Event::Search(msg) => return self.update_search(msg),
+            Event::OpenSaved => {
+                let saved = self.settings.saved_searches.clone();
+                return self.update_search(SearchMsg::OpenSaved(saved));
+            }
             Event::Opened => {
                 let place = place_window(id, self.search_layout.bounds);
                 let show = window::set_mode(id, window::Mode::Windowed);
@@ -235,7 +242,7 @@ impl App {
         let Some(open) = &mut self.search_window else {
             return Task::none();
         };
-        let menu_closed = matches!(msg, SearchMsg::MenuClose);
+        let menu_closed = matches!(msg, SearchMsg::MenuClose | SearchMsg::MenuClicked(_));
         let resized = matches!(msg, SearchMsg::ColResized { .. });
         let effects = open.state.update(msg);
         let cols = open.state.cols;
@@ -307,6 +314,10 @@ impl App {
             SearchEffect::Open { path, is_dir: true } => check(id, Target::Folder(path)),
             SearchEffect::Open { path, .. } => check(id, Target::File(path)),
             SearchEffect::Reveal(path) => check(id, Target::Reveal(path)),
+            SearchEffect::Keep { text, on } => {
+                self.keep_search(&text, on);
+                Task::none()
+            }
             SearchEffect::CopyPath(path) => {
                 let note = SearchMsg::Note(Some("パスをコピーしました".into()));
                 let copied = iced::clipboard::write(path.to_string_lossy().into_owned());
@@ -342,6 +353,8 @@ impl App {
             .on_input(move |v| send(SearchMsg::Input(v)))
             .size(15)
             .padding([5, 8]);
+        let star = star_button(self, &open.state.text, 15)
+            .on_press(Msg::SearchWindow(id, Event::OpenSaved));
         let list = FileList::search_results(&open.state, &self.icons, move |ev| {
             list_msg(ev).map_or(Msg::RedrawPing(id), send)
         });
@@ -349,7 +362,7 @@ impl App {
             .size(12)
             .wrapping(text::Wrapping::None);
         let body = column![
-            container(input).padding(6),
+            container(row![input, star].align_y(iced::Alignment::Center)).padding(6),
             Element::new(list),
             container(status)
                 .padding([3, 8])
@@ -363,8 +376,10 @@ impl App {
                     MenuEvent::Close => SearchMsg::MenuClose,
                 })
             };
-            let menu = ContextMenu::new(&menu.items, menu.at, &[], &self.theme, on_event);
-            Element::new(menu)
+            Element::new(match menu.at {
+                Some(at) => ContextMenu::new(&menu.items, at, &[], &self.theme, on_event),
+                None => ContextMenu::under_button(&menu.items, &self.theme, on_event),
+            })
         });
         // メニューが無いときも重ねておく。形が変わると、入力欄の状態が作り直される
         stack![body, menu].into()
@@ -586,6 +601,43 @@ mod tests {
         let why = find(r"C:\my docs").unwrap_err();
         assert!(why.contains(r"C:\my は台帳に載っていません"), "{why}");
         assert!(why.contains("囲"), "直し方も伝える: {why}");
+    }
+
+    #[test]
+    fn a_saved_search_is_picked_from_the_star() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = boot(tmp.path());
+        let id = with_results(&mut app, tmp.path(), &["a1"]);
+        let star = |app: &App, mark: &str| {
+            let mut ui = simulator(view_window(app, id));
+            ui.find(mark).expect(mark).bounds().center()
+        };
+        star(&app, "☆");
+        app.settings.saved_searches = vec!["a".into(), "*.psd".into()];
+        let at = star(&app, "★"); // 今の言葉 (a) は保存済み
+        let left = || click(iced::mouse::Button::Left);
+
+        act(&mut app, id, left(), at);
+        let menu = |app: &App| app.search_window.as_ref().unwrap().state.menu.is_some();
+        assert!(menu(&app));
+        // 続けて押してしまっても (ダブルクリック)、先頭の項目は選ばれない
+        act(&mut app, id, left(), at);
+        assert!(!menu(&app));
+
+        // メニューは押した場所の下に出て、窓の右端からはみ出さない
+        act(&mut app, id, left(), at);
+        let mut ui = simulator(view_window(&app, id));
+        ui.point_at(at);
+        let moved = iced::mouse::Event::CursorMoved { position: at };
+        let _ = ui.simulate([iced::Event::Mouse(moved)]);
+        ui.point_at(Point::new(at.x - 300.0, at.y + 85.0)); // 3 行目
+        let _ = ui.simulate(left());
+        for m in ui.into_messages().collect::<Vec<_>>() {
+            let _ = update(&mut app, m);
+        }
+        let state = &app.search_window.as_ref().unwrap().state;
+        assert_eq!(state.text, "*.psd ");
+        assert!(state.menu.is_none());
     }
 
     #[test]

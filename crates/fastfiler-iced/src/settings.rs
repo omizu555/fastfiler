@@ -33,6 +33,9 @@ pub struct AppSettings {
     /// 起動高速) | "gpu" = wgpu/DX12 (大画面で描画が重い場合の選択肢)。
     #[serde(default)]
     pub renderer: Option<String>,
+    /// 保存した検索の言葉 (検索ボックスの ★)。
+    #[serde(default)]
+    pub saved_searches: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -55,6 +58,7 @@ impl Default for AppSettings {
             font_family: None,
             style: None,
             renderer: None,
+            saved_searches: Vec::new(),
         }
     }
 }

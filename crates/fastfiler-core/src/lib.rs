@@ -15,6 +15,7 @@ pub mod menu;
 pub mod model;
 pub mod msg;
 pub mod persist;
+pub mod saved_searches;
 pub mod scrollbar;
 pub mod search_window;
 pub mod selection;

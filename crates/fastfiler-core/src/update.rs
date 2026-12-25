@@ -415,6 +415,13 @@ pub fn update_pane(p: &mut PaneState, id: PaneId, locked: bool, msg: PaneMsg) ->
             }
             vec![Effect::ShowShellMenu { paths }]
         }
+        PaneMsg::OpenSavedSearches(saved) => {
+            if let Some(sui) = &p.search {
+                let items = crate::saved_searches::menu(&saved, &sui.query);
+                p.overlay = Some(Overlay::SavedSearches { items });
+            }
+            vec![]
+        }
         // overlay なし状態で届いたメニュー操作は無視
         PaneMsg::MenuClicked(_) | PaneMsg::MenuClose => vec![],
         PaneMsg::CancelJobRequest => match &p.job {
@@ -508,6 +515,7 @@ fn update_overlay(
             | PaneMsg::BandSelect { .. }
             | PaneMsg::RightPressed { .. }
             | PaneMsg::OpenMenu { .. }
+            | PaneMsg::OpenSavedSearches(_)
             | PaneMsg::ShellMenuRequest { .. }
             | PaneMsg::HeaderClicked(_)
             | PaneMsg::ColResized { .. }
@@ -647,6 +655,34 @@ fn update_overlay(
                         cwd: dest,
                     }],
                     _ => vec![], // キャンセル
+                })
+            }
+            PaneMsg::MenuClose | PaneMsg::ClearSelection | PaneMsg::BlankPressed => {
+                p.overlay = None;
+                Some(vec![])
+            }
+            _ => Some(vec![]),
+        },
+        Overlay::SavedSearches { items } => match msg {
+            PaneMsg::MenuClicked(path) => {
+                let item = path.first().and_then(|&ix| items.get(ix));
+                let Some(item) = item.filter(|i| i.enabled) else {
+                    return Some(vec![]);
+                };
+                let action = item.action.clone();
+                p.overlay = None;
+                Some(match action {
+                    MenuAction::SaveSearch(text) => vec![Effect::KeepSearch { text, on: true }],
+                    MenuAction::ForgetSearch(text) => vec![Effect::KeepSearch { text, on: false }],
+                    MenuAction::UseSearch(text) => match &mut p.search {
+                        Some(sui) => {
+                            // 続けて打った言葉がつながらないようにする
+                            sui.query = text + " ";
+                            vec![Effect::SearchFilled { pane: id }]
+                        }
+                        None => vec![],
+                    },
+                    _ => vec![],
                 })
             }
             PaneMsg::MenuClose | PaneMsg::ClearSelection | PaneMsg::BlankPressed => {
@@ -933,8 +969,13 @@ fn run_menu_action(
             };
             vec![Effect::ShowProperties { path }]
         }
-        // キャンセル等 (閉じるだけ)。後の 2 つは検索の窓のメニューにしか出ない
-        MenuAction::Submenu | MenuAction::Reveal | MenuAction::CopyPath => vec![],
+        // 右クリックのメニューには出ない (Submenu は開閉だけ)
+        MenuAction::Submenu
+        | MenuAction::Reveal
+        | MenuAction::CopyPath
+        | MenuAction::SaveSearch(_)
+        | MenuAction::ForgetSearch(_)
+        | MenuAction::UseSearch(_) => vec![],
     }
 }
 
@@ -1293,6 +1334,74 @@ mod tests {
         p.entries = names.iter().map(|(n, d)| entry(n, *d)).collect();
         p.viewport_h = 240.0;
         p
+    }
+
+    /// 検索バーに `text` を入れ、★ のメニューを開いたペイン。
+    fn pane_with_star_menu(text: &str, saved: &[&str]) -> PaneState {
+        let mut p = pane_with(&[("a.txt", false)]);
+        let saved = saved.iter().map(|s| s.to_string()).collect();
+        for msg in [
+            PaneMsg::OpenSearch,
+            PaneMsg::SearchInput(text.into()),
+            PaneMsg::OpenSavedSearches(saved),
+        ] {
+            assert_eq!(update_pane(&mut p, PaneId::default(), false, msg), []);
+        }
+        p
+    }
+
+    #[test]
+    fn a_saved_search_goes_into_the_search_box() {
+        let mut p = pane_with_star_menu("old", &["*.psd", r"E:\temp"]);
+        let id = PaneId::default();
+        assert!(matches!(p.overlay, Some(Overlay::SavedSearches { .. })));
+        let fx = update_pane(&mut p, id, false, PaneMsg::MenuClicked(vec![2]));
+        assert_eq!(fx, [Effect::SearchFilled { pane: id }]);
+        assert!(p.overlay.is_none());
+        // 続けて打った言葉がつながらないよう、空白を足しておく
+        assert_eq!(p.search.unwrap().query, r"E:\temp ");
+    }
+
+    #[test]
+    fn the_star_menu_saves_and_forgets() {
+        let click = |text: &str| {
+            let mut p = pane_with_star_menu(text, &["*.psd"]);
+            let fx = update_pane(
+                &mut p,
+                PaneId::default(),
+                false,
+                PaneMsg::MenuClicked(vec![0]),
+            );
+            assert_eq!(p.search.as_ref().unwrap().query, text);
+            (fx, p.overlay.is_some())
+        };
+        let keep = |text: &str, on| {
+            let text = text.into();
+            (vec![Effect::KeepSearch { text, on }], false)
+        };
+        assert_eq!(click("報告"), keep("報告", true));
+        assert_eq!(click("*.psd"), keep("*.psd", false));
+        assert_eq!(click(""), (vec![], true), "選べない項目では閉じない");
+    }
+
+    #[test]
+    fn the_star_menu_closes_without_closing_the_search() {
+        for msg in [PaneMsg::MenuClose, PaneMsg::ClearSelection] {
+            let mut p = pane_with_star_menu("a", &[]);
+            update_pane(&mut p, PaneId::default(), false, msg);
+            assert!(p.overlay.is_none());
+            assert!(p.search.is_some());
+        }
+    }
+
+    #[test]
+    fn the_star_works_while_the_path_is_being_edited() {
+        let mut p = pane_with(&[]);
+        let id = PaneId::default();
+        update_pane(&mut p, id, false, PaneMsg::OpenSearch);
+        update_pane(&mut p, id, false, PaneMsg::OpenPathEdit);
+        update_pane(&mut p, id, false, PaneMsg::OpenSavedSearches(vec![]));
+        assert!(matches!(p.overlay, Some(Overlay::SavedSearches { .. })));
     }
 
     #[test]

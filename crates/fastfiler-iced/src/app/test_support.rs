@@ -74,6 +74,13 @@ pub fn search_query_for_test(app: &App) -> Option<String> {
         .map(|s| s.query.clone())
 }
 
+/// 統合テスト用: フォーカスペインの検索を始めたか。
+pub fn search_started_for_test(app: &App) -> bool {
+    let pane = app.model.panes.get(app.model.focused_pane());
+    let search = pane.and_then(|p| p.search.as_ref());
+    search.is_some_and(|s| s.showing)
+}
+
 /// 統合テスト用: OLE ヒットテスト表 (物理px) を物理座標で引いた解決ペイン。
 pub fn ole_hit_for_test(app: &App, x: f32, y: f32) -> Option<PaneId> {
     app.refresh_ole_snapshot();

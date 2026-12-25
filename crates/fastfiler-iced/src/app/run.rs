@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use fastfiler_core::update_app::{update_app, AppMsg};
-use fastfiler_core::{PaneId, PaneMsg, PaneState};
+use fastfiler_core::{saved_searches, PaneId, PaneMsg, PaneState};
+use fastfiler_domain::query::Query;
 use iced::Task;
 
 use super::ole::ole_diag;
@@ -42,6 +43,14 @@ impl AfterJob {
 }
 
 impl App {
+    /// 検索の言葉を保存する (`on` が false なら、保存をやめる)。
+    pub(super) fn keep_search(&mut self, text: &str, on: bool) {
+        let change = |s: &mut crate::settings::AppSettings| {
+            saved_searches::keep(&mut s.saved_searches, text, on);
+        };
+        self.settings = crate::settings::update(change);
+    }
+
     /// ジョブが終わった。成功していれば後始末をする (失敗や中止なら、写せていない
     /// ものがあるかもしれないので、元には触らない)。
     pub(super) fn finish_job(
@@ -168,6 +177,14 @@ impl App {
                         AppMsg::Pane(pane, PaneMsg::SearchStarted(job_id)),
                     );
                 }
+                Effect::SearchFilled { pane } => {
+                    let search = self.model.panes.get(pane).and_then(|p| p.search.as_ref());
+                    let ready = search.is_some_and(|s| Query::parse(&s.query).is_ok());
+                    if ready {
+                        tasks.push(self.apply(AppMsg::Pane(pane, PaneMsg::SearchCommit)));
+                    }
+                }
+                Effect::KeepSearch { text, on } => self.keep_search(&text, on),
                 Effect::ShowShellMenu { paths } => {
                     if let Some(hwnd) = self.hwnd {
                         let paths: Vec<String> = paths

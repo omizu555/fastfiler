@@ -20,6 +20,10 @@ use iced::{Border, Color, Element, Event, Length, Pixels, Point, Rectangle, Shad
 
 const ITEM_H: f32 = 26.0;
 const PANEL_W: f32 = 220.0;
+/// 検索の言葉を並べるメニューの幅 (フォルダのパスが入る)。
+const WIDE_W: f32 = 380.0;
+/// ボタンを押したカーソルから、下に出すメニューまでの間。
+const BUTTON_GAP: f32 = 18.0;
 
 /// widget 内部状態: at が負 (位置指定なし) のとき、最初に観測したカーソル位置を
 /// 記憶してそこで開く (フッタ右クリック等、呼び出し側が座標を知らないケース)。
@@ -40,6 +44,9 @@ pub struct ContextMenu<'a, Message> {
     items: &'a [MenuItem],
     at: (f32, f32),
     open_path: &'a [usize],
+    width: f32,
+    /// カーソル位置で開くときに、下へずらす量。
+    gap: f32,
     /// テーマの 37 色キーから直接渡される配色 (bg, hover, border, text)。
     /// iced palette 経由だとライトテーマでハイライトが背景に溶けるため直結する
     colors: (Color, Color, Color, Color),
@@ -58,6 +65,8 @@ impl<'a, Message> ContextMenu<'a, Message> {
             items,
             at,
             open_path,
+            width: PANEL_W,
+            gap: 0.0,
             colors: (
                 theme.surface_bg,
                 theme.menu_hover,
@@ -65,6 +74,20 @@ impl<'a, Message> ContextMenu<'a, Message> {
                 theme.text,
             ),
             on_event: Box::new(on_event),
+        }
+    }
+
+    /// 今押したボタンの下に出す、幅の広いメニュー。カーソルに重ねないのは、続けて
+    /// 押したとき (ダブルクリック) に先頭の項目を選ばないため。
+    pub fn under_button(
+        items: &'a [MenuItem],
+        theme: &crate::theme::Theme,
+        on_event: impl Fn(MenuEvent) -> Message + 'a,
+    ) -> Self {
+        Self {
+            width: WIDE_W,
+            gap: BUTTON_GAP,
+            ..Self::new(items, (-1.0, -1.0), &[], theme, on_event)
         }
     }
 
@@ -80,7 +103,7 @@ impl<'a, Message> ContextMenu<'a, Message> {
         }
         let p = cursor
             .position()
-            .map(|p| (p.x, p.y))
+            .map(|p| (p.x, p.y + self.gap))
             .unwrap_or((100.0, 100.0));
         state.opened_at.set(Some(p));
         p
@@ -97,10 +120,12 @@ impl<'a, Message> ContextMenu<'a, Message> {
         let (mut x, mut y) = at;
         // 右端で折り返したら以降のサブも左へ展開し続ける (右往左往させない)
         let mut open_left = false;
+        let width = self.width.min(viewport.width);
         loop {
             let h = items.len() as f32 * ITEM_H + 8.0;
             let px;
-            (px, open_left) = place_panel_x(x, viewport.width, !prefix.is_empty(), open_left);
+            (px, open_left) =
+                place_panel_x(x, width, viewport.width, !prefix.is_empty(), open_left);
             // 下端は上へずらす (フリップではなく clamp)
             let py = if y + h > viewport.height {
                 (viewport.height - h).max(0.0)
@@ -110,7 +135,7 @@ impl<'a, Message> ContextMenu<'a, Message> {
             let rect = Rectangle {
                 x: px,
                 y: py,
-                width: PANEL_W,
+                width,
                 height: h,
             };
             out.push((rect, items, prefix.clone()));
@@ -124,9 +149,9 @@ impl<'a, Message> ContextMenu<'a, Message> {
                 break;
             }
             x = if open_left {
-                rect.x - PANEL_W + 4.0
+                rect.x - width + 4.0
             } else {
-                rect.x + PANEL_W - 4.0
+                rect.x + width - 4.0
             };
             y = rect.y + 4.0 + ix as f32 * ITEM_H;
             prefix.push(ix);
@@ -139,20 +164,26 @@ impl<'a, Message> ContextMenu<'a, Message> {
 /// パネル x 座標の決定 (純関数)。基本は右へ展開し、右端に収まらないときだけ
 /// 左へ折り返す (エクスプローラ準拠):
 /// - ルート: カーソルの左側へ
-/// - サブ: 親パネルの左隣へ (以前は `x - PANEL_W` で親の真上に重なっていた —
+/// - サブ: 親パネルの左隣へ (以前は `x - width` で親の真上に重なっていた —
 ///   実機報告「右端でサブメニューが重なる」の原因)
 ///
 /// 戻り値: (確定 x, 以降のサブを左展開するか)。
-fn place_panel_x(x: f32, viewport_w: f32, is_sub: bool, open_left: bool) -> (f32, bool) {
+fn place_panel_x(
+    x: f32,
+    width: f32,
+    viewport_w: f32,
+    is_sub: bool,
+    open_left: bool,
+) -> (f32, bool) {
     if open_left {
         return (x.max(0.0), true);
     }
-    if x + PANEL_W > viewport_w {
+    if x + width > viewport_w {
         let flipped = if is_sub {
-            // x = 親の右端 - 4 なので、親の左隣 = x - 2*PANEL_W + 8
-            x - 2.0 * PANEL_W + 8.0
+            // x = 親の右端 - 4 なので、親の左隣 = x - 2*width + 8
+            x - 2.0 * width + 8.0
         } else {
-            x - PANEL_W
+            x - width
         };
         (flipped.max(0.0), true)
     } else {
@@ -357,6 +388,10 @@ fn fastfiler_iced_radius_sm() -> iced::border::Radius {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn place_panel_x(x: f32, viewport_w: f32, is_sub: bool, open_left: bool) -> (f32, bool) {
+        super::place_panel_x(x, PANEL_W, viewport_w, is_sub, open_left)
+    }
 
     #[test]
     fn panel_opens_right_when_space() {

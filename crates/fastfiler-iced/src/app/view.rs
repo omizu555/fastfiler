@@ -8,7 +8,7 @@ use fastfiler_core::model::ModalKind;
 use fastfiler_core::transfer::ConflictChoice;
 use fastfiler_core::tree::TreeMsg;
 use fastfiler_core::update_app::{AppMsg, TabMsg};
-use fastfiler_core::{Overlay, PaneId, PaneMsg};
+use fastfiler_core::{saved_searches, Overlay, PaneId, PaneMsg};
 use iced::widget::{button, column, container, row, stack, text, text_editor, text_input};
 use iced::{window, Element, Length, Size};
 
@@ -194,6 +194,16 @@ pub fn view(app: &App) -> Element<'_, Msg> {
         Some(Overlay::DropMenu { items, at, .. }) => {
             let pane = focused;
             let menu = ContextMenu::new(items, *at, &[], &app.theme, move |ev| match ev {
+                MenuEvent::Clicked(path) => {
+                    Msg::Core(AppMsg::Pane(pane, PaneMsg::MenuClicked(path)))
+                }
+                MenuEvent::Close => Msg::Core(AppMsg::Pane(pane, PaneMsg::MenuClose)),
+            });
+            stack![root, Element::new(menu)].into()
+        }
+        Some(Overlay::SavedSearches { items }) => {
+            let pane = focused;
+            let menu = ContextMenu::under_button(items, &app.theme, move |ev| match ev {
                 MenuEvent::Clicked(path) => {
                     Msg::Core(AppMsg::Pane(pane, PaneMsg::MenuClicked(path)))
                 }
@@ -493,6 +503,14 @@ fn render_node<'a>(app: &'a App, node: &'a PaneNode, size: Size, multi: bool) ->
 
 /// 1 ペインの描画: ヘッダ (パスバー + ↔ ↕ ×) + 一覧 + フッタ。
 /// フォーカスペインには青枠 (F-204)。
+/// 保存した検索を開くボタン。検索ボックスの内容が保存済みなら ★。
+pub(super) fn star_button<'a>(app: &App, words: &str, size: u32) -> button::Button<'a, Msg> {
+    let saved = saved_searches::contains(&app.settings.saved_searches, words);
+    button(text(if saved { "★" } else { "☆" }).size(size))
+        .style(button::text)
+        .padding([1, 6])
+}
+
 fn pane_view(app: &App, id: PaneId, multi: bool) -> Element<'_, Msg> {
     let Some(p) = app.model.panes.get(id) else {
         return text("").into();
@@ -554,6 +572,7 @@ fn pane_view(app: &App, id: PaneId, multi: bool) -> Element<'_, Msg> {
                 .on_submit(Msg::Core(AppMsg::Pane(id, PaneMsg::SearchCommit)))
                 .size(13)
                 .padding([2, 6]),
+            star_button(app, &sui.query, 13).on_press(Msg::OpenSavedSearches(id)),
             summary,
             button(text("×").size(13))
                 .style(button::text)

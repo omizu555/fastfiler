@@ -199,6 +199,8 @@ pub enum Overlay {
         paths: Vec<std::path::PathBuf>,
         dest: std::path::PathBuf,
     },
+    /// 検索ボックスの ★ のメニュー。
+    SavedSearches { items: Vec<crate::menu::MenuItem> },
     /// 右クリックメニュー (F-904)。at はウィンドウ座標。
     ContextMenu {
         items: Vec<crate::menu::MenuItem>,

@@ -125,6 +125,8 @@ pub enum PaneMsg {
     SearchStarted(u64),
     /// 指定パスへ移動 (ワークスペースツリーのクリック — F-306)。ロック規則適用。
     NavigateTo(std::path::PathBuf),
+    /// 検索ボックスの ★ を押した (保存してある言葉を添えて)。
+    OpenSavedSearches(Vec<String>),
     // ---- 右クリックメニュー (Phase 5a) ----
     /// メニューを開く (GUI 層が templates/commands/can_paste を同期採取して渡す)。
     OpenMenu {

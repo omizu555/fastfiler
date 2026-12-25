@@ -55,6 +55,11 @@ pub enum MenuAction {
     Reveal,
     /// パスを文字としてコピーする (検索の窓)。
     CopyPath,
+    /// 検索の言葉を保存する (検索ボックスの ★)。
+    SaveSearch(String),
+    ForgetSearch(String),
+    /// 保存した言葉を検索ボックスに入れる。
+    UseSearch(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -75,7 +80,7 @@ impl MenuItem {
         }
     }
 
-    fn disabled(mut self, off: bool) -> Self {
+    pub(crate) fn disabled(mut self, off: bool) -> Self {
         self.enabled = !off;
         self
     }
